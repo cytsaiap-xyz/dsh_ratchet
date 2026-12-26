@@ -1256,13 +1256,18 @@ fn is_as_stored(root: &Path, files: &[PathBuf], names: Vec<u8>, deadline: Instan
     Some(())
 }
 
+/// The folder with the attributes of a repository that are not in the checkout.
+fn info_dir(git_dir: &Path) -> PathBuf {
+    common_dir(git_dir).join("info")
+}
+
 /// The index of a repository, and where in the state directory its settled
 /// copy is or would be. That is an index git has looked through and written
 /// again: it gives the same diff, without the reads that `unsettled_bytes`
 /// counts. The index of the repository is neither written nor locked: that is
 /// for the user's own commands. A copy is named after the state of the index it
-/// was made from and never made again while it is there, so calls side by side
-/// can all read it.
+/// was made from (and of `info/attributes`) and never made again while it is
+/// there, so calls side by side can all read it.
 struct Settled {
     git_dir: PathBuf,
     own: PathBuf,
@@ -1284,7 +1289,13 @@ impl Settled {
         }
         let modified = meta.modified().ok()?;
         let since = modified.duration_since(UNIX_EPOCH).ok()?;
-        let name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
+        let mut name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
+        // Attributes that are removed leave no time behind but that of their
+        // folder, in which git writes too, as after `git gc`.
+        let attributes = std::fs::metadata(info_dir(&git_dir).join("attributes")).and_then(|meta| meta.modified());
+        if let Some((secs, nanos)) = attributes.ok().and_then(index_time) {
+            name.push_str(&format!("-{secs}.{nanos}"));
+        }
         // git runs in `root`, so the path must not depend on the folder.
         let copy = std::path::absolute(keep_in).ok()?.join(name);
         Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
@@ -1292,10 +1303,7 @@ impl Settled {
 
     /// The files with attributes that are not in the checkout.
     fn attribute_files(&self) -> Vec<PathBuf> {
-        let info = common_dir(&self.git_dir).join("info");
-        let mut files = vec![info.join("attributes"), "/etc/gitattributes".into()];
-        // The folder has a new time when the file is removed.
-        files.push(info);
+        let mut files = vec![info_dir(&self.git_dir).join("attributes"), "/etc/gitattributes".into()];
         files.extend(user_git_dir().map(|dir| dir.join("attributes")));
         files
     }
@@ -1337,7 +1345,10 @@ impl Settled {
         let written = index_time(self.modified)?;
         // A filter that was at work in the checkout can be gone from them, and
         // need not have changed the size of a file.
-        if last_change(&self.attribute_files()).is_some_and(|changed| changed >= written) {
+        let mut files = self.attribute_files();
+        // The folder has a new time when the file in it is removed.
+        files.push(info_dir(&self.git_dir));
+        if last_change(&files).is_some_and(|changed| changed >= written) {
             return None;
         }
         settled_by_clock(root, bytes, written, deadline)?;
@@ -3310,7 +3321,8 @@ index 587be6b..0000000
         ] {
             let _ = std::fs::remove_file(keep_in.join(SETTLED_LOCK_FILE));
             assert!(kept(&dir, &keep_in).files.is_empty(), "{file}");
-            assert_eq!(copies(), 1, "{file}");
+            // With the one from before, under other attributes, that stays a while.
+            assert!((1..=2).contains(&copies()), "{file}");
             let path = dir.join(file);
             let before = std::fs::read(&path).ok();
             std::fs::write(&path, [before.clone().unwrap_or_default().as_slice(), text.as_bytes()].concat()).unwrap();
@@ -3326,6 +3338,44 @@ index 587be6b..0000000
             git(&dir, &["update-index", "-q", "--refresh"]);
             touch(&dir.join(".git/index"), then);
             next_second();
+        }
+    }
+
+    /// The attributes of the repository are removed, which leaves no time but
+    /// that of their folder. git writes in that folder as well, and that alone
+    /// is no reason to make the copy again.
+    #[test]
+    fn a_copy_stays_when_only_git_writes_beside_the_attributes() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-info");
+        let attributes = dir.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        std::fs::write(&attributes, "*.txt -text\n").unwrap();
+        write(&dir, ".gitattributes", "*.txt text\n");
+        for i in 0..40 {
+            write(&dir, &long_name(i), &format!("line {i}\r\n").repeat(6_000));
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "crlf"]);
+        for i in 0..40 {
+            touch(&dir.join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        let copy = keep_in.join(&names_in(&keep_in)[0]);
+        let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+        let first = made();
+        next_second();
+        git(&dir, &["update-server-info"]);
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        assert_eq!((names_in(&keep_in).len(), made()), (1, first));
+
+        std::fs::remove_file(&attributes).unwrap();
+        for _ in 0..2 {
+            let changes = kept(&dir, &keep_in);
+            assert_eq!(changes, session_changes(&dir, "HEAD", None, far()).unwrap());
+            assert_eq!(changes.files.len(), 40);
         }
     }
 
