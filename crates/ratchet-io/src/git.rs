@@ -428,12 +428,17 @@ fn empty_tree(root: &Path) -> &'static str {
 /// `parse_diff_impl` reads one form of the output, so what the user's
 /// configuration would change in it is asked for here. With
 /// `diff.interHunkContext` git joins hunks and prints the lines between them,
-/// and with `diff.submodule` a submodule that moved is not a file. See
+/// and with `diff.submodule` a submodule that moved is not a file. With
+/// `diff.algorithm=histogram` a JSON file of 30,000 lines written anew costs
+/// git 25 times the instructions, and of lines that moved or repeat, others
+/// count as added than in CI, where nothing is set. `myers` is the default
+/// of git, and as an option it wins over `diff.<driver>.algorithm` too. See
 /// `git_command` for what has no option of its own.
-const DIFF_ARGS: [&str; 10] = [
+const DIFF_ARGS: [&str; 11] = [
     "diff",
     "-U0",
     "--inter-hunk-context=0",
+    "--diff-algorithm=myers",
     "--submodule=short",
     "--no-color",
     "--no-ext-diff",
@@ -1861,6 +1866,7 @@ fn patches_log(
         "-p",
         "-U0",
         "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -1982,6 +1988,7 @@ fn commit_log_batch(
         "-p",
         "-U0",
         "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -3816,6 +3823,53 @@ index 587be6b..0000000
         for file in seen {
             let lines: Vec<(u32, &str)> = file.lines.iter().map(|l| (l.line, l.text.as_str())).collect();
             assert_eq!(lines, [(5, "five"), (8, "eight")]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Which lines of a change are the added ones is for git to choose, and
+    /// it chooses as it does for someone without a setting, as in CI.
+    #[test]
+    fn the_lines_added_do_not_depend_on_the_users_diff_algorithm() {
+        let dir = repo("git-algorithm");
+        write(&dir, "a.txt", "a\nb\nb\n");
+        write(&dir, "b.md", "1\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        let base = head(&dir, far()).unwrap().unwrap();
+        write(&dir, "a.txt", "d\nb\na\n");
+        // No rule reads this one, so that the other is asked for by its name.
+        write(&dir, "b.md", "2\n");
+        git(&dir, &["commit", "-qam", "change"]);
+        let tip = head(&dir, far()).unwrap().unwrap();
+        let rules = rules(&[("no-d", "paths: ['*.txt']", "d")]);
+        let reads: &dyn Fn(&str) -> bool = &|p| p == "a.txt";
+        let read = || {
+            let session = session_changes(&dir, &base, None, far()).unwrap().files;
+            let range = range_changes(&dir, &base, &tip, &rules, far()).unwrap().files;
+            git(&dir, &["reset", "-q", "--soft", &base]);
+            let staged = staged_changes(&dir, &rules, far()).unwrap().files;
+            git(&dir, &["reset", "-q", "--soft", &tip]);
+            let (mut whole, mut by_name) = (Vec::new(), Vec::new());
+            scan_recent_commits(&dir, 1, far(), &mut |c| whole.extend(c.files)).unwrap();
+            scan_recent_commits_reading(&dir, 1, far(), Some(reads), &mut |c| by_name.extend(c.files)).unwrap();
+            [("session", session), ("range", range), ("staged", staged), ("log", whole), ("log by name", by_name)]
+        };
+        let plain = read();
+        for (what, files) in &plain {
+            let lines: Vec<(u32, &str)> = files[0].lines.iter().map(|l| (l.line, l.text.as_str())).collect();
+            assert_eq!(lines, [(1, "d"), (3, "a")], "{what}");
+        }
+        // Set for all files, and for the files of one kind.
+        write(&dir, ".git/info/attributes", "*.txt diff=x\n");
+        for key in ["diff.algorithm", "diff.x.algorithm"] {
+            for value in ["histogram", "patience", "minimal"] {
+                git(&dir, &["config", key, value]);
+                for (now, plain) in read().iter().zip(&plain) {
+                    assert_eq!(now, plain, "{key}={value}");
+                }
+            }
+            git(&dir, &["config", "--unset", key]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
