@@ -101,8 +101,9 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
 }
 
 /// For every git on a copy of the index, which may write it again. With these
-/// settings on, git would write a form that `walk_index` does not read.
-const PLAIN_INDEX: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "index.sparse=false"];
+/// settings on, git would write a form that `walk_index` does not read. To git
+/// before 2.36 `core.fsmonitor=false` names a hook; no value is off for all.
+const PLAIN_INDEX: [&str; 6] = ["-c", "core.fsmonitor=", "-c", "core.splitIndex=false", "-c", "index.sparse=false"];
 
 /// `run` with `index` in place of the repository's own index.
 fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
@@ -1443,8 +1444,8 @@ impl Settled {
         let entries = std::fs::metadata(&self.copy).map_or(0, |meta| meta.len()) / 100;
         let now = Instant::now();
         let spare = deadline.saturating_duration_since(now) * 3 / 4;
-        // It takes git up to twice as long as the diff.
-        if took > SHORT_DIFF + Duration::from_micros(entries) && spare > took * 2 {
+        // It takes git two to three times as long as the diff.
+        if took > SHORT_DIFF + Duration::from_micros(entries) && spare > took * 3 {
             self.renew(root, now + spare);
         }
     }

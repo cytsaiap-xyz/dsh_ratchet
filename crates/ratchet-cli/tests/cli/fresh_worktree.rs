@@ -33,7 +33,8 @@ bad: edit src/a.rs -> run git push
 const SESSIONS: [&str; 4] = ["s1", "s2", "s3", "s4"];
 
 /// A repository with 2 MB of files as old as its index, one of them edited
-/// since, and a `git` that first looks at `$GIT_SHIM`.
+/// since, and a `git` that first looks at `$GIT_SHIM`. As before git 2.36,
+/// `core.fsmonitor=false` is a hook of that name to it.
 struct Fresh {
     repo: TestRepo,
     path: String,
@@ -70,6 +71,7 @@ fn fresh(tag: &str) -> Fresh {
          /*' diff '*) echo used >> '{log}'; [ \"$GIT_SHIM\" = gone ] && rm -f \"$GIT_INDEX_FILE\" ;;\n\
          ' '*' diff '*) [ \"$GIT_SHIM\" = heavy ] && sleep 2 ;;\n\
          esac\n\
+         for arg; do shift; [ \"$arg\" = core.fsmonitor=false ] && arg=core.fsmonitor=no-such-hook; set -- \"$@\" \"$arg\"; done\n\
          exec '{real}' \"$@\"\n",
         log = log.display(),
         real = real.display(),
