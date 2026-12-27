@@ -239,8 +239,10 @@ overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
 plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6
 plan.failed                  process id of the last hook that could not write the plan it compiled, as on a full disk; removed when a plan is written
-git-index-<mtime>-<size>     copy of the git index that git has refreshed; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree
-git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read it stays, and counts for a minute
+git-index-<mtime>-<size>     copy of the git index in which no file is in doubt; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree: before the diff where the times of the files are enough, else by git after it. Not used once settings or attributes changed: where there is a `.git/info/attributes`, its time is part of the name. A hook that makes one removes those of other repositories after 14 days
+git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read, or that is of no use since a `.gitattributes` changed, it stays, and counts for a minute
+git-index.renew              the same for the hook that has git renew a copy, after its own diff and with time to spare, once files have a new time and the old content
+git-index-tmp-*              a second name of a copy, or one in the making, for a single git; one that a killed hook left is removed when the next copy is made
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
