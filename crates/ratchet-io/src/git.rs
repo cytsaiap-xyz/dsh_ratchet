@@ -3994,9 +3994,11 @@ index 587be6b..0000000
         Settled::of(dir, keep_in).unwrap().renew(dir, far())
     }
 
+    /// Waits until files have a later second than any written so far. Not from
+    /// `file_secs`, which is late: a file can have the second after it.
     fn next_second() {
-        let started = file_secs();
-        while file_secs() == started {
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        while file_secs() <= started {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
