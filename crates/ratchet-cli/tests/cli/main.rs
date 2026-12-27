@@ -37,6 +37,7 @@ mod review_fixes;
 mod seamless_cli;
 #[cfg(unix)]
 mod slow_hooks;
+mod stalled_downloads;
 mod universal_harnesses;
 mod update;
 mod user_guidance;
