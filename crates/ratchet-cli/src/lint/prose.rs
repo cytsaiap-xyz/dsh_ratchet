@@ -2054,7 +2054,7 @@ pub(super) fn link_targets(file: &LintFile, prose: &[ProseLine]) -> Vec<LinkTarg
         }
         let masked = mask_code(&line.text);
 
-        // 1. Markdown links: `[...](target)` (excluding external URLs, anchors, placeholders).
+        // 1. Markdown links: `[...](target)` (excluding external URLs, embedded images, anchors, placeholders).
         let bytes = masked.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -2070,6 +2070,8 @@ pub(super) fn link_targets(file: &LintFile, prose: &[ProseLine]) -> Vec<LinkTarg
                         || clean.starts_with('/')
                         || clean.starts_with("mailto:")
                         || clean.starts_with("tel:")
+                        // An embedded image: long, and with many a `/` in it.
+                        || clean.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
                         || clean.contains("://")
                         || has_placeholder(clean);
                     if !skip {
