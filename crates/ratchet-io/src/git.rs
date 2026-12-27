@@ -4861,7 +4861,8 @@ index 587be6b..0000000
         let read = changes_read_by(&dir, &["--cached"], &rules, far()).unwrap();
         assert_eq!(read.unwrap_err().to_string(), "git diff: output too large");
         assert!(staged_changes(&dir, &rules, far()).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // On Windows a git that was just stopped may still have a file open.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
