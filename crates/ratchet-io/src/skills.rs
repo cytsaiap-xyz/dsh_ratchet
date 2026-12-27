@@ -1550,7 +1550,9 @@ mod tests {
         assert_eq!(walk("skills", 1), (40, 1, 1));
         assert_eq!(walk("few", waits::THREADS), (1, 1, 1));
         let (files, open, threads) = walk("skills", waits::THREADS);
-        assert!(files == 40 && threads > 4 && open <= threads + 1, "{files} files, {open} open, {threads} threads");
+        // Some are closed and others opened while they are counted. With the
+        // ones above it left open there would be several for each thread.
+        assert!(files == 40 && threads > 4 && open <= 2 * threads, "{files} files, {open} open, {threads} threads");
     }
 
     #[test]
