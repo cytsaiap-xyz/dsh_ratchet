@@ -66,7 +66,7 @@ fn fresh(tag: &str) -> Fresh {
     let shim = format!(
         "#!/bin/sh\n\
          case \"$GIT_INDEX_FILE $*\" in\n\
-         /*update-index*) echo made >> '{log}'; [ \"$GIT_SHIM\" = slow ] && exec sleep 60; [ \"$GIT_SHIM\" = old ] && exit 129; sleep 0.3 ;;\n\
+         /*--force-write-index*) echo made >> '{log}'; [ \"$GIT_SHIM\" = slow ] && exec sleep 60; [ \"$GIT_SHIM\" = old ] && exit 129; sleep 0.3 ;;\n\
          /*' diff '*) echo used >> '{log}'; [ \"$GIT_SHIM\" = gone ] && rm -f \"$GIT_INDEX_FILE\" ;;\n\
          ' '*' diff '*) [ \"$GIT_SHIM\" = heavy ] && sleep 2 ;;\n\
          esac\n\
