@@ -4,6 +4,25 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-27
+
+Fixes for checks that could go missing without a word. **If you use OpenCode 2, upgrade**: Ratchet did not work there before this version.
+
+### Upgrading
+- **OpenCode**: run `ratchet sync` in each repository after the upgrade and start a new session. OpenCode 2 does not load the plugin file that an older version of Ratchet wrote, so no hook can bring it up to date by itself. `ratchet doctor` now says when the file is an old one. If you are on OpenCode 1, bring it to 1.3.4 or later first: an older one may fail to start with the new file.
+- **A slow test suite has to finish in the foreground to count.** If your agent's tests take longer than its command timeout, tell it to use a longer one.
+
+### Fixed
+- **OpenCode 2 is supported.** It has a new plugin interface and did not load Ratchet's plugin, so no rule was checked. One plugin file now serves OpenCode 2 and OpenCode 1 (1.3.4 or later).
+- **OpenCode, both versions**: a command is judged once, by the project's rules, from the directory it runs in, a test run counts by its real exit status, and a `before:` rule asks for tests from the first edit of a session on.
+- **Finish rules work the same however many a plan has.** The record of a test run and of a Stop has room for all of them.
+- **A slow or failing `git` no longer counts toward the circuit breaker**, and neither does a hook that runs out of time. Such a call is let through and reported as before, and the next one is checked. Only internal errors of Ratchet switch it off for a session.
+- **A test run counts only once it has finished**, also when the harness moves it to the background.
+- **A `fail_closed` rule cannot hold a turn for ever.** When Stop cannot be checked in time, or `git` gives no answer, it blocks once and lets the turn it kept going end.
+
+### Changed
+- **Crate API.** `ratchet_io::state` has `record_unanswered`, and `ratchet_core::types` has `MAX_SESSION_LINE_BYTES`.
+
 ## [0.8.1] - 2026-12-26
 
 Speed in the places where Ratchet was still slow: large repositories, fresh clones and worktrees, sparse checkouts, slow drives and bad connections. In those places a hook could run out of time, and a passing test run was then not recorded. An ordinary hook call in a small repository costs what it did.

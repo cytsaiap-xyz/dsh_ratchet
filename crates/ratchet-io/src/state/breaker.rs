@@ -26,9 +26,9 @@ pub fn breaker_tripped(state_dir: &Path, session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Records one internal error or deadline overrun for the session: appends a
-/// byte to `sessions/<id>.fail`, a `FailOpen` event to `events.jsonl` and a
-/// line to `sessions/<id>.open`. When this trips the breaker it bumps
+/// Records one internal error for the session: appends a byte to
+/// `sessions/<id>.fail`, a `FailOpen` event to `events.jsonl` and a line to
+/// `sessions/<id>.open`. When this trips the breaker it bumps
 /// `Overrides::tripped_sessions` and sets `disabled` at
 /// `BREAKER_DISABLE_SESSIONS`. Never fails (errors are swallowed).
 ///
@@ -36,6 +36,18 @@ pub fn breaker_tripped(state_dir: &Path, session_id: &str) -> bool {
 /// for one call (two `if` patterns matching a compound command) and all
 /// fail, the call is counted once.
 pub fn record_fail_open(state_dir: &Path, session_id: &str, surface: &str, reason: &str, dedup: Option<&str>) {
+    record(state_dir, session_id, surface, reason, dedup, true);
+}
+
+/// `record_fail_open` for a call that went through because it ran out of time
+/// or `git` could not tell what changed. It says nothing about the next call,
+/// least of all one that needs no `git`, so it is logged and shown the same
+/// way and the breaker does not count it: the rules stay on.
+pub fn record_unanswered(state_dir: &Path, session_id: &str, surface: &str, reason: &str, dedup: Option<&str>) {
+    record(state_dir, session_id, surface, reason, dedup, false);
+}
+
+fn record(state_dir: &Path, session_id: &str, surface: &str, reason: &str, dedup: Option<&str>, counts: bool) {
     if let Some(key) = dedup.filter(|k| !k.is_empty()) {
         let marker = session_file(state_dir, session_id, &format!("call-{}", file_id(key)));
         let create = || OpenOptions::new().write(true).create_new(true).open(&marker);
@@ -54,8 +66,6 @@ pub fn record_fail_open(state_dir: &Path, session_id: &str, surface: &str, reaso
         }
     }
     let reason = cut(reason, 300).replace(['\n', '\r'], " ");
-    let fail = session_file(state_dir, session_id, "fail");
-    let _ = append_bytes(&fail, b"x");
     let _ = append_event(
         state_dir,
         &Event {
@@ -72,6 +82,11 @@ pub fn record_fail_open(state_dir: &Path, session_id: &str, surface: &str, reaso
         &session_file(state_dir, session_id, "open"),
         format!("{surface}: {reason}\n").as_bytes(),
     );
+    if !counts {
+        return;
+    }
+    let fail = session_file(state_dir, session_id, "fail");
+    let _ = append_bytes(&fail, b"x");
     let tripped_now = fs::metadata(&fail)
         .map(|m| m.len() == u64::from(BREAKER_THRESHOLD))
         .unwrap_or(false);

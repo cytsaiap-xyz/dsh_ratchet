@@ -36,7 +36,7 @@ A package is named after its folder, except one: the package in `crates/ratchet-
 - Results: `Finding {rule_id, kind, level, message, fix, source, source_line, quote, path, line, observed, heuristic}`, `sort_findings`, `Decision {Allow, Warn{lines}, Deny{reason}}`, `StopOutcome {Allow, Block{message}}`, `StopDecision {outcome, user_lines, newly_warned, block_key, block_keys}`.
 - Hooks: `HookEventName`, `HookCommon`, `SessionStartInput`, `PreToolUseInput`, `PostToolUseInput`, `PostToolUseFailureInput`, `StopInput`, `HookEvent::parse`, `HookOutput {exit_code, stdout, stderr}` with `silent`, `deny`, `system_message`, `stop_block`, `HandlerSpec {event, matcher, if_filter, is_async, timeout_secs}`.
 - State: `SessionRecord {session_id, base, started_at, started_at_ms, late}`, `TestEvidence {ts, command, family, success, scoped, masked, piped, inferred_from_output, head, digests}` with `proves`, `StopRecord`, `SessionEntry {Base, Evidence, Stop, Warned, Rebase}`, `SessionState::from_entries`, `Event {ts, kind, session_id, surface, rule_id, detail, duration_ms}`, `EventKind {Violation, Ask, Warn, ShadowHit, Approved, FailOpen, Deferral, Dispute, SlowHook}`, `Overrides {wrong, tripped_sessions, disabled}`.
-- Constants: `DENY_MAX_BYTES` 600, `STOP_MAX_BYTES` 1500, `MAX_FINDINGS_PER_MESSAGE` 5, `MAX_CHECKS_BYTES`, `BREAKER_THRESHOLD` 3, `BREAKER_DISABLE_SESSIONS` 3, `MAX_CHANGED_FILES_AT_STOP` 200, `MAX_APPEND_BYTES` 4096.
+- Constants: `DENY_MAX_BYTES` 600, `STOP_MAX_BYTES` 1500, `MAX_FINDINGS_PER_MESSAGE` 5, `MAX_CHECKS_BYTES`, `BREAKER_THRESHOLD` 3, `BREAKER_DISABLE_SESSIONS` 3, `MAX_CHANGED_FILES_AT_STOP` 200, `MAX_APPEND_BYTES` 4096, `MAX_SESSION_LINE_BYTES` 1 MiB.
 
 ## Public signatures by file
 
@@ -170,6 +170,7 @@ pub fn load_overrides(state_dir: &Path) -> Overrides;
 pub fn save_overrides(state_dir: &Path, overrides: &Overrides) -> Result<()>;
 pub fn breaker_tripped(state_dir: &Path, session_id: &str) -> bool;
 pub fn record_fail_open(state_dir: &Path, session_id: &str, surface: &str, reason: &str, dedup: Option<&str> /* tool_use_id */);
+pub fn record_unanswered(state_dir: &Path, session_id: &str, surface: &str, reason: &str, dedup: Option<&str>); // out of time, or no answer from git: logged and labelled like the above, never a breaker count
 pub fn note_config_problem(state_dir: &Path, session_id: &str, surface: &str, detail: &str) -> bool; // invalid checks.yaml: one event per session, never a breaker count
 pub fn take_label(state_dir: &Path, session_id: &str) -> Option<usize>;
 pub fn remove_state(state_dir: &Path) -> Result<()>;
@@ -250,12 +251,12 @@ sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
 sessions/<session-id>.warned keys known to be among the "warned" lines, so that a notice already shown costs no read of the session file
-sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)
+sessions/<session-id>.fail   one byte per internal error that let a call through (not a timeout, nor an error of git); >= 3 bytes = breaker tripped (one stat)
 sessions/<session-id>.open   one line per fail-open not yet labelled
 manifest.json                what init/sync wrote, for uninstall
 ```
 
-Appends are single `O_APPEND` writes of at most 4 KB, no locks; a torn last line is ignored. The evidence log is the `evidence` entries of the session file.
+Appends are single `O_APPEND` writes of at most 4 KB (1 MiB for a line of a session file, which names every finish rule), no locks; a torn last line is ignored. The evidence log is the `evidence` entries of the session file.
 
 ## The hooks block (`.claude/settings.local.json`)
 

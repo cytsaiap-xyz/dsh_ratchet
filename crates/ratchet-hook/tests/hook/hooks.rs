@@ -3455,6 +3455,62 @@ fn opencode_harness_end_to_end_sync_deny_warn_allow_and_remove() {
     assert!(!dir.join(ratchet_io::opencode::HOOKS_PATH).exists());
 }
 
+/// OpenCode 2 names its shell `shell`, runs a command in its `workdir` and
+/// reports the result in its own shape.
+#[test]
+fn opencode_2_calls_are_judged_and_recorded() {
+    let dir = repo("opencode-2", &ENFORCE);
+    write(&dir, "services/api/readme.md", "x\n");
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::OpenCode, ..Default::default() };
+    let send = |event: &str, extra: Value| -> Value {
+        let payload = with(json!({ "sessionID": "oc2", "cwd": dir }), extra);
+        serde_json::from_str(&ratchet_hook::handle_event(event, &payload, &opts).stdout).unwrap()
+    };
+    assert_eq!(send("session.start", json!({})), json!({}));
+    let before = |args: Value| send("tool.execute.before", json!({ "tool": "shell", "args": args }));
+    assert_eq!(before(json!({ "command": "npm install zod" }))["decision"], "deny");
+    assert_eq!(before(json!({ "command": "pnpm install" })), json!({ "decision": "allow" }));
+    for workdir in [json!("services/api"), json!(dir.join("services/api"))] {
+        let out = before(json!({ "command": "touch .env.local", "workdir": workdir }));
+        assert_eq!(out["decision"], "deny", "{workdir}: {out}");
+        assert_eq!(before(json!({ "command": "ls", "workdir": workdir })), json!({ "decision": "allow" }));
+    }
+
+    // A rule for a path is not about the same path elsewhere, nor is a finish
+    // rule about a commit in another repository.
+    let away = scratch("opencode-2-away");
+    git(&away, &["init", "-q", "-b", "main"]);
+    let there = |command: &str| before(json!({ "command": command, "workdir": away }));
+    assert_eq!(there("npm install zod")["decision"], "deny", "the project's rules go with its session");
+    assert_eq!(there("ls")["decision"], "allow");
+    write(&dir, "src/a.ts", "export const a = 13;\n");
+    let yaml = std::fs::read_to_string(dir.join(".ratchet/checks.yaml")).unwrap();
+    write(&dir, ".ratchet/checks.yaml", &yaml.replace("accept_scoped: false }", "accept_scoped: false, before: [git commit] }"));
+    assert_eq!(there("git commit -m x")["decision"], "allow");
+    for workdir in [json!("services/api"), json!(dir)] {
+        let out = before(json!({ "command": "git commit -m x", "workdir": workdir }));
+        assert_eq!(out["decision"], "deny", "{workdir}: {out}");
+    }
+
+    // The call is judged once: one event, and one approval lets it through.
+    let touch = json!({ "command": "touch .env.local", "workdir": "services/api" });
+    let denied = state::read_events(&state_of(&dir)).unwrap().len();
+    assert_eq!(before(touch)["decision"], "deny");
+    assert_eq!(state::read_events(&state_of(&dir)).unwrap().len(), denied + 1, "judged once");
+
+    let proves = |result: Value| {
+        let args = json!({ "command": "pnpm test" });
+        send("tool.execute.after", json!({ "tool": "shell", "args": args, "result": result }));
+        let session = state::load_session(&state_of(&dir), "oc2").unwrap();
+        (session.evidence.len(), session.evidence.last().is_some_and(|e| e.proves(false)))
+    };
+    let running = json!({ "output": { "output": "", "exitCode": null, "shellID": "sh_1" } });
+    assert_eq!(proves(running), (0, false), "not over yet");
+    assert_eq!(proves(json!({ "output": { "output": "", "exitCode": null } })), (1, false));
+    assert_eq!(proves(json!({ "output": { "output": "FAIL", "exitCode": 1 } })), (2, false));
+    assert_eq!(proves(json!({ "output": { "output": "ok", "exitCode": 0 } })), (3, true));
+}
+
 #[test]
 fn windsurf_harness_end_to_end_sync_deny_warn_allow_and_remove() {
     let dir = repo("windsurf-e2e", &ENFORCE);
@@ -5802,4 +5858,140 @@ fn a_fail_closed_plan_runs_its_warn_checks_at_each_stop() {
         let out = stop(&dir, "s1");
         assert!(block_message(&out).contains("fail-closed: timed out"), "{name}: {out:?}");
     }
+}
+
+/// A plan of `n` finish rules, each for the same files, with long names.
+fn many_finish_rules(n: usize) -> String {
+    let mut yaml = checks(&ENFORCE);
+    for i in 0..n {
+        yaml.push_str(&format!(
+            r#"
+  - id: every-package-has-tests-that-pass-{i:03}
+    kind: freshness
+    from: {{ source: AGENTS.md, quote: "After your last change, `pnpm test` must pass." }}
+    level: enforce
+    when: {{ changed: ["src/**/*.ts"] }}
+    require: {{ commands: ["pnpm test"], accept_scoped: false }}
+    message: "Run `pnpm test`."
+    tests:
+      - {{ trace: [{{ edit: src/a.ts }}, {{ run: "pnpm test", exit: 0 }}, {{ stop: {{}} }}], expect: pass }}
+      - {{ trace: [{{ edit: src/a.ts }}, {{ stop: {{}} }}], expect: fail }}
+"#
+        ));
+    }
+    yaml
+}
+
+/// However many rules a plan has, a block and a test run are recorded: the
+/// first Stop blocks, the same content does not block again, and a run that
+/// passes clears every rule.
+#[test]
+fn a_plan_with_many_finish_rules_blocks_and_clears_like_a_small_one() {
+    for n in [24, 60, 250] {
+        let dir = custom_repo(&format!("many-rules-{n}"), &many_finish_rules(n));
+        start(&dir, "s1");
+        write(&dir, "src/a.ts", "export const a = 2;\n");
+        let out = stop(&dir, "s1");
+        assert!(block_message(&out).contains(&format!("{} issues to fix", n + 1)), "{n}: {out:?}");
+        assert!(system_message(&stop_with(&dir, "s1", true, "Done.")).contains("still open"), "{n}");
+        assert!(system_message(&stop(&dir, "s1")).contains("still open"), "{n}: the block was recorded");
+        // A failed run, then other content: it blocks again.
+        ran(&dir, "s1", "pnpm test", false);
+        write(&dir, "src/a.ts", "export const a = 3;\n");
+        block_message(&stop(&dir, "s1"));
+
+        ran(&dir, "s1", "pnpm test", true);
+        let session = state::load_session(&state_of(&dir), "s1").unwrap();
+        assert_eq!(session.evidence.last().unwrap().digests.len(), n + 1, "{n}: every rule is in the record");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{n}");
+        assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
+        let events = state::read_events(&state_of(&dir)).unwrap();
+        assert!(events.iter().all(|e| e.kind != EventKind::FailOpen), "{n}: {events:?}");
+    }
+}
+
+/// `git` cannot answer: the calls that need it go through and say so, and the
+/// rules that do not need it stay on for the rest of the session.
+#[test]
+fn a_repository_git_cannot_read_leaves_the_other_rules_on() {
+    let dir = repo("no-answer", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+    write(&dir, ".git/config", "[core\n");
+    for _ in 0..5 {
+        ran(&dir, "s1", "pnpm test", true);
+        assert_eq!(stop(&dir, "s1").exit_code, 0);
+    }
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    assert!(events.iter().filter(|e| e.kind == EventKind::FailOpen).count() >= 5, "{events:?}");
+    assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
+    assert!(deny_reason(&bash(&dir, "s1", "npm i")).contains("pnpm-only"));
+    assert!(deny_reason(&edit(&dir, "s1", ".env")).contains("no-env-writes"));
+    // It answers again: the finish rule is back too.
+    write(&dir, ".git/config", &config);
+    assert!(block_message(&stop(&dir, "s1")).contains("[tests-fresh]"));
+}
+
+/// Calls that run out of time are let through, each of them, and the next
+/// one is checked.
+#[test]
+fn calls_that_run_out_of_time_leave_the_rules_on() {
+    let dir = npm_repo("late-lax", "");
+    let state = scratch("late-lax-state");
+    let pre = |i: usize| {
+        let mut base = common(&dir, "lax", "PreToolUse");
+        base["tool_use_id"] = json!(format!("lax-{i}"));
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }))
+    };
+    assert_eq!(decision(&run_entry(&["PreToolUse"], &pre(0), &[], &state)).0, "deny");
+    let stuck = [("RATCHET_DEADLINE_SCALE", "1"), ("RATCHET_TEST_PRE_TOOL_DELAY_MS", "3000")];
+    for i in 1..=4 {
+        assert_silent(&run_entry(&["PreToolUse"], &pre(i), &stuck, &state), "a late call");
+    }
+    assert_eq!(fail_bytes(&state), 0);
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre(5), &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+}
+
+/// A run the harness moved to the background has no result yet.
+#[test]
+fn a_test_run_moved_to_the_background_is_not_evidence() {
+    let dir = repo("moved", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let answer = |extra: Value| {
+        let mut response = json!({ "stdout": "", "stderr": "", "interrupted": false, "isImage": false });
+        for (k, v) in extra.as_object().unwrap() {
+            response[k] = v.clone();
+        }
+        let payload = with(
+            common(&dir, "s1", "PostToolUse"),
+            json!({ "tool_name": "Bash", "tool_input": { "command": "pnpm test", "timeout": 1000 }, "tool_response": response }),
+        );
+        assert_eq!(ratchet_hook::handle(HookEventName::PostToolUse, &payload, None), HookOutput::silent());
+        state::load_session(&state_of(&dir), "s1").unwrap().evidence.len()
+    };
+    assert_eq!(answer(json!({ "backgroundTaskId": "b1" })), 0);
+    assert_eq!(answer(json!({ "backgroundTaskId": "b1", "timedOutAfterMs": 1000 })), 0);
+    block_message(&stop(&dir, "s1"));
+    assert_eq!(answer(json!({ "backgroundTaskId": null })), 1);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}
+
+/// `fail_closed` blocks a Stop that `git` gives no answer for, and lets the
+/// turn it kept going end: nothing else would, as the breaker does not count
+/// such a call.
+#[test]
+fn a_fail_closed_stop_without_an_answer_blocks_once() {
+    let yaml = checks(&ENFORCE).replace("    level: enforce\n    when:", "    level: enforce\n    fail_closed: true\n    when:");
+    let dir = custom_repo("fail-closed-once", &yaml);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, ".git/config", "[core\n");
+    for _ in 0..4 {
+        assert!(block_message(&stop(&dir, "s1")).contains("fail-closed"));
+        assert_eq!(stop_with(&dir, "s1", true, "Done.").exit_code, 0);
+    }
+    assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
 }

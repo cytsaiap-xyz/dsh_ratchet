@@ -36,10 +36,12 @@ impl<'a> Checkouts<'a> {
     }
 
     /// False when every place `cmd` may act in is known, and none is in the
-    /// worktree `root`: `git -C ../other commit`.
+    /// worktree `root`: `git -C ../other commit`, or any command of a call
+    /// that starts outside of `root`.
     pub fn may_act_in(&self, root: &Path, cmd: &SimpleCommand) -> bool {
         if cmd.dirs.is_empty() && !cmd.args.iter().any(|a| a == "-C") {
-            return true;
+            return self.cwd.starts_with(root)
+                || !matches!((self.cwd.canonicalize(), root.canonicalize()), (Ok(cwd), Ok(root)) if !cwd.starts_with(&root));
         }
         let Some(dirs) = places(cmd) else { return true };
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());

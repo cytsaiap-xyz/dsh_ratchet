@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::translate::{
-    extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
+    call_workdir, extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
     json_output, non_empty_error, non_empty_str, parse_claude_pre_tool_output, patch_batch,
     patch_writes, run_adapter_entry, take_post_response, translate_input_bytes, EventMeta,
     HookTranslator, NormalizedTool, PreToolDecision, Translation,
@@ -124,23 +124,6 @@ pub(crate) fn command_line<S: AsRef<str>>(words: &[S]) -> String {
         .map(|(i, p)| if i > 0 && is_plain_assignment(p) { p.to_owned() } else { quote_word(p) })
         .collect();
     quoted.join(" ")
-}
-
-/// The working directory a shell call names for itself (`workdir`, or
-/// `working_directory` as a `local_shell` action names it), unless it is
-/// the event's `cwd`. Codex 0.177 sends the call's directory as the event's
-/// `cwd` and no `workdir`; an older or other client may send it here.
-fn call_workdir(tool_input: &Value, cwd: &str) -> Option<String> {
-    let dir = non_empty_str(tool_input, "workdir").or_else(|| non_empty_str(tool_input, "working_directory"))?;
-    let same = !cwd.is_empty() && (dir == cwd || dir.trim_end_matches('/') == cwd.trim_end_matches('/'));
-    if same || dir == "." {
-        return None;
-    }
-    // This is a literal path, not a shell operand. A synthetic `cd` would
-    // lose Windows drive paths and names containing glob characters.
-    let path = std::path::Path::new(cwd).join(dir);
-    let path = if path.is_absolute() { path } else { std::env::current_dir().ok()?.join(path) };
-    path.into_os_string().into_string().ok()
 }
 
 /// `NAME=value` with a name the shell takes for one and a value of bytes it

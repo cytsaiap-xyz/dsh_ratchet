@@ -12,11 +12,12 @@ use ratchet_core::types::{
 };
 use ratchet_core::{artifact, freshness, render};
 use ratchet_io::{git, state};
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cmd_runner::evaluate_artifact_commands;
-use crate::runtime::{arm_watchdog_if_needed, log_event, log_findings, user_output, Ctx};
+use crate::runtime::{answered, arm_watchdog_if_needed, log_event, log_findings, user_output, Ctx};
 
 /// Key an adapter sets to `true` on the translated `tool_response` when the
 /// harness reported neither an error nor an exit status for a shell call.
@@ -58,7 +59,7 @@ fn ensure_record(
     }
     let record = SessionRecord {
         session_id: session_id.to_owned(),
-        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        base: answered(git::head(ctx.root, ctx.deadline))?.unwrap_or_default(),
         started_at: state::now_secs(),
         started_at_ms: state::now_millis(),
         late: true,
@@ -82,7 +83,7 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
     let (started_at, started_at_ms) = (state::now_secs(), state::now_millis());
     let record = SessionRecord {
         session_id: session_id.clone(),
-        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        base: answered(git::head(ctx.root, ctx.deadline))?.unwrap_or_default(),
         started_at,
         started_at_ms,
         late: false,
@@ -121,15 +122,29 @@ struct BashToolResponse {
     stdout: String,
     #[serde(default)]
     stderr: String,
-    #[serde(default)]
-    interrupted: bool,
 }
 
-/// Zero-alloc `interrupted` extractor for unmasked test runs (skips `stdout`/`stderr`).
+/// How a call ended, read for every test run (skips `stdout` and `stderr`).
 #[derive(Debug, Default, Deserialize)]
-struct BashInterruptedOnly {
+struct BashEnd {
     #[serde(default)]
     interrupted: bool,
+    /// There when the command still runs: the harness moved it to the
+    /// background, at its timeout or because the user asked for it.
+    #[serde(default, rename = "backgroundTaskId")]
+    background_task: Option<IgnoredAny>,
+}
+
+impl BashEnd {
+    fn of(response: &PostResponse<'_>) -> BashEnd {
+        match response {
+            PostResponse::Raw(raw) => raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default(),
+            PostResponse::Value(value) => BashEnd {
+                interrupted: value.and_then(|v| v.get("interrupted")).and_then(Value::as_bool).unwrap_or(false),
+                background_task: value.and_then(|v| v.get("backgroundTaskId")).filter(|id| !id.is_null()).map(|_| IgnoredAny),
+            },
+        }
+    }
 }
 
 /// Evidence for one finished Bash call, when it ran a test command of a
@@ -181,6 +196,13 @@ pub(crate) fn record_evidence(
         return Ok(HookOutput::silent());
     };
 
+    // Nor is one done that the harness moved to the background: it has no
+    // result yet, whatever the answer says.
+    let end = if failure { BashEnd::default() } else { BashEnd::of(&response) };
+    if end.background_task.is_some() {
+        return Ok(HookOutput::silent());
+    }
+
     // About to spawn git: arm the deferred watchdog now.
     arm_watchdog_if_needed(ctx.arm_watchdog(), event, ctx.harness, ctx.started());
 
@@ -209,18 +231,16 @@ pub(crate) fn record_evidence(
                     .is_some_and(|run| run.masked && !run.may_not_run)
             }));
 
-    let (success, stdout, stderr) = if failure {
-        (false, String::new(), String::new())
-    } else if needs_streams {
+    let success = !failure && !end.interrupted;
+    let (stdout, stderr) = if needs_streams {
         match response {
             PostResponse::Raw(raw_response) => {
                 let parsed = raw_response
                     .and_then(|raw| serde_json::from_str::<BashToolResponse>(raw.get()).ok())
                     .unwrap_or_default();
-                (!parsed.interrupted, parsed.stdout, parsed.stderr)
+                (parsed.stdout, parsed.stderr)
             }
             PostResponse::Value(Some(val)) => {
-                let interrupted = val.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
                 // A harness without an exit status may name its text `output`.
                 let out = val
                     .get("stdout")
@@ -228,23 +248,12 @@ pub(crate) fn record_evidence(
                     .or_else(|| val.get("output").and_then(Value::as_str).filter(|_| exit_unknown))
                     .unwrap_or("")
                     .to_owned();
-                let err = val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned();
-                (!interrupted, out, err)
+                (out, val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned())
             }
-            PostResponse::Value(None) => (true, String::new(), String::new()),
+            PostResponse::Value(None) => (String::new(), String::new()),
         }
     } else {
-        // Unmasked test run: skip stdout/stderr zero-alloc; only check `interrupted`.
-        let interrupted = match response {
-            PostResponse::Raw(raw_response) => raw_response
-                .and_then(|raw| serde_json::from_str::<BashInterruptedOnly>(raw.get()).ok())
-                .is_some_and(|r| r.interrupted),
-            PostResponse::Value(Some(val)) => {
-                val.get("interrupted").and_then(Value::as_bool).unwrap_or(false)
-            }
-            PostResponse::Value(None) => false,
-        };
-        (!interrupted, String::new(), String::new())
+        (String::new(), String::new())
     };
     let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
     let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
@@ -253,7 +262,7 @@ pub(crate) fn record_evidence(
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let covered = finish_scopes(ctx.plan);
     let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
-    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), ctx.deadline)?;
+    let changes = answered(git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), ctx.deadline))?;
     let captured = candidate
         .filter(|(_, digest)| {
             ctx.plan
@@ -371,11 +380,11 @@ fn rebaseline(ctx: &Ctx<'_>, session_id: &str, base: &str, deadline: Instant) ->
     if base.is_empty() {
         return Ok(None);
     }
-    let head = git::head(ctx.root, deadline)?.unwrap_or_default();
+    let head = answered(git::head(ctx.root, deadline))?.unwrap_or_default();
     if head.is_empty()
         || base == head
-        || git::is_ancestor(ctx.root, base, &head, deadline)?
-        || git::rewritten_from(ctx.root, base, &head, deadline)?
+        || answered(git::is_ancestor(ctx.root, base, &head, deadline))?
+        || answered(git::rewritten_from(ctx.root, base, &head, deadline))?
     {
         return Ok(None);
     }
@@ -409,7 +418,7 @@ pub(crate) fn gated_findings(
         let covered = finish_scopes(ctx.plan);
         let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
         let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
-            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), deadline)?;
+            let changes = answered(git::session_changes_with(ctx.root, base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), deadline))?;
             Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
         };
         // The runs so far were recorded against this base, so a run after a
@@ -460,7 +469,7 @@ fn artifact_findings(
     }
     let mut told = changes.clone();
     let deadline = if asked_before { ctx.deadline } else { crate::runtime::fetch_deadline(ctx) };
-    match git::tell_lines(ctx.root, &mut told, want_lines, deadline) {
+    match answered(git::tell_lines(ctx.root, &mut told, want_lines, deadline)) {
         Ok(()) => {
             if judged.files.len() < changes.files.len() {
                 told.files.retain(|f| !f.pre_session);
@@ -533,7 +542,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     let want_lines = |path: &str| line_scopes.iter().any(|scope| scope.matches(path));
     let covered = stop_scopes(ctx.plan);
     let want_content = |path: &str| covered.as_ref().is_none_or(|scopes| scopes.iter().any(|scope| scope.matches(path)));
-    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_content, &want_lines, Some(ctx.state_dir), ctx.deadline)?;
+    let changes = answered(git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_content, &want_lines, Some(ctx.state_dir), ctx.deadline))?;
     // Freshness rules need only paths and change hashes, so they are
     // decided over any number of files. Artifact rules read lines and run
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::MAX_APPEND_BYTES;
+use ratchet_core::types::{MAX_APPEND_BYTES, MAX_SESSION_LINE_BYTES};
 use serde::de::DeserializeOwned;
 
 use crate::git::text_lines;
@@ -66,7 +66,18 @@ pub(super) fn session_file(state_dir: &Path, session_id: &str, ext: &str) -> Pat
 /// One `O_APPEND` write of `bytes`, creating the file and, only when
 /// needed, its directory.
 pub(super) fn append_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_APPEND_BYTES {
+    append_up_to(MAX_APPEND_BYTES, path, bytes)
+}
+
+/// `append_bytes` for a line of a session file, which may be longer. The
+/// calls of one session seldom write at the same moment, and a line cut short
+/// is skipped like any other.
+pub(super) fn append_session_line(path: &Path, line: &[u8]) -> Result<()> {
+    append_up_to(MAX_SESSION_LINE_BYTES, path, line)
+}
+
+fn append_up_to(most: usize, path: &Path, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > most {
         bail!("record of {} bytes exceeds the append limit", bytes.len());
     }
     let open = || OpenOptions::new().append(true).create(true).open(path);
