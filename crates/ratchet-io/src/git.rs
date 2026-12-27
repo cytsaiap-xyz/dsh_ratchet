@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -718,7 +718,23 @@ fn should_use_fast_untracked(root: &Path) -> bool {
     }
     let Some(gd) = git_dir(root) else { return false };
     let Ok(meta) = std::fs::metadata(gd.join("index")) else { return false };
-    meta.len() >= FAST_UNTRACKED_INDEX_BYTES && !has_ignorecase_config(root)
+    meta.len() >= FAST_UNTRACKED_INDEX_BYTES && !has_ignorecase_config(root) && !is_sparse_index(&gd.join("index"))
+}
+
+/// Whether the index has folders in place of the files outside a sparse
+/// checkout. For the index-guided scan git would first unfold them all, twice,
+/// where its own search leaves them folded. The mark is an empty extension
+/// that git writes last, or last but one; bytes that look like it by chance
+/// cost no more than the faster way.
+fn is_sparse_index(index: &Path) -> bool {
+    let end = || {
+        let mut file = std::fs::File::open(index)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(128)))?;
+        let mut end = Vec::new();
+        file.read_to_end(&mut end).map(|_| end)
+    };
+    end().is_ok_and(|end: Vec<u8>| end.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"))
 }
 
 /// Fast non-cryptographic hasher for internal git index path lookups
@@ -4123,6 +4139,69 @@ index 587be6b..0000000
             assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
             assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both ways to look for new files say the same in a sparse checkout, and
+    /// the one that has git unfold the index is not taken when it is sparse.
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_index_is_searched_by_git() {
+        let dir = repo("git-sparse-index");
+        // On macOS git sets it, and its own search is taken for that alone.
+        git(&dir, &["config", "core.ignorecase", "false"]);
+        write(&dir, ".gitignore", "*.log\n");
+        for i in 0..900 {
+            write(&dir, &format!("app/a-file-with-a-long-name-{i:04}.ts"), "a\n");
+        }
+        for i in 0..20 {
+            write(&dir, &format!("lib/p{i:02}/b.ts"), "b\n");
+            write(&dir, &format!("lib/p{i:02}/.gitignore"), "dist/\n");
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        assert!(should_use_fast_untracked(&dir));
+        git(&dir, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        git(&dir, &["sparse-checkout", "set", "app"]);
+        assert!(!dir.join("lib").exists());
+        let tree = dir.join("../git-sparse-index-tree");
+        let _ = std::fs::remove_dir_all(&tree);
+
+        let is_fast = |dir: &Path, expected: bool, what: &str| {
+            assert_eq!(should_use_fast_untracked(dir), expected, "{what}");
+            let found = untracked_files(dir, far()).unwrap();
+            assert_eq!(found, untracked_files_git(dir, far()).unwrap(), "{what}");
+            assert_eq!(found, untracked_files_indexed(dir, far()).unwrap(), "{what}");
+            found
+        };
+        assert_eq!(is_fast(&dir, false, "as it is"), Vec::<String>::new());
+        for (path, name) in [
+            ("app/new.ts", "in the checkout"),
+            ("app/new.log", "ignored"),
+            ("app/sub/new.ts", "in a new folder"),
+            ("other/new.ts", "in another new folder"),
+            ("lib/p03/new.ts", "outside the checkout"),
+            ("lib/p03/dist/new.js", "ignored by a file that is not checked out"),
+        ] {
+            write(&dir, path, "n\n");
+            is_fast(&dir, false, name);
+        }
+        let new = ["app/new.ts", "app/sub/new.ts", "lib/p03/new.ts", "other/new.ts"];
+        assert_eq!(is_fast(&dir, false, "all of them"), new);
+
+        // Another extension comes after the mark.
+        git(&dir, &["config", "index.threads", "true"]);
+        git(&dir, &["update-index", "--force-write-index"]);
+        assert_eq!(is_fast(&dir, false, "index.threads"), new);
+        git(&dir, &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()]);
+        git(&tree, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        git(&tree, &["sparse-checkout", "set", "app"]);
+        write(&tree, "app/new.ts", "n\n");
+        assert_eq!(is_fast(&tree, false, "a linked worktree"), ["app/new.ts"]);
+
+        git(&dir, &["sparse-checkout", "init", "--cone", "--no-sparse-index"]);
+        assert_eq!(is_fast(&dir, true, "a full index again"), new);
+        std::fs::remove_dir_all(&tree).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
