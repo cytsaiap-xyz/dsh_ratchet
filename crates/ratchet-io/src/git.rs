@@ -3861,6 +3861,55 @@ index 587be6b..0000000
         }
     }
 
+    /// There git is asked for a list and then for a patch, both on the copy.
+    #[test]
+    fn a_copy_gives_the_same_changes_in_a_sparse_partial_clone() {
+        let (origin, _, then) = unsettled_repo("git-settled-sparse-origin");
+        for i in 0..40 {
+            write(&origin, &format!("src/{}", long_name(i)), &format!("line {i}\r\n").repeat(6_000));
+        }
+        write(&origin, "docs/a.md", "one\n");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "sub"]);
+        let base = head(&origin, far()).unwrap().unwrap();
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", paths::for_git(&origin).display()).replace('\\', "/");
+        let (dir, keep_in) = (temp_dir("git-settled-sparse"), temp_dir("git-settled-sparse-state"));
+        git(&dir, &["clone", "-q", "--filter=blob:none", "--sparse", &url, "."]);
+        git(&dir, &["sparse-checkout", "set", "src"]);
+        write(&origin, "docs/a.md", "two\n");
+        git(&origin, &["commit", "-qam", "upstream"]);
+        git(&dir, &["pull", "-q", "--ff-only"]);
+        for i in 0..40 {
+            touch(&dir.join("src").join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+
+        let told = |keep_in| {
+            let changes = session_changes_with(&dir, &base, None, &|_| true, &|_| false, keep_in, far()).unwrap();
+            (changes.files.len(), changes)
+        };
+        for expected in [1, 1, 2, 42] {
+            if expected == 2 {
+                std::fs::write(dir.join("src").join(long_name(7)), "by the agent\n").unwrap();
+            }
+            if expected == 42 {
+                write(&dir, ".gitattributes", "*.txt text\n");
+            }
+            let changes = told(Some(&keep_in));
+            assert_eq!(changes, told(None));
+            assert_eq!(changes.0, expected, "{changes:?}");
+            let copies = names_in(&keep_in).iter().filter(|name| *name != SETTLED_LOCK_FILE).count();
+            assert_eq!(copies, usize::from(expected != 42), "{:?}", names_in(&keep_in));
+        }
+        for dir in [origin, dir, keep_in] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// The attributes of the repository are removed, which leaves no time but
     /// that of their folder. git writes in that folder as well, and that alone
     /// is no reason to make the copy again.
