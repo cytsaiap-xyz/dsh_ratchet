@@ -867,6 +867,187 @@ fn an_out_of_scope_change_after_a_block_does_not_block_again() {
     assert_eq!(stop(&dir, "s1").exit_code, 0);
 }
 
+/// A finish rule for `pnpm test` over `changed`, which holds `git push` back
+/// too, one for `pnpm lint` over `docs/`, and the `extra` rules.
+fn finish_rules(changed: &str, extra: &str) -> String {
+    let rule = |id: &str, changed: &str, file: &str, command: &str, more: &str| {
+        format!(
+            r#"  - id: {id}
+    kind: freshness
+    from: {{ source: AGENTS.md, quote: "After your last change, `pnpm test` must pass." }}
+    level: enforce
+    when: {{ changed: {changed} }}
+    require: {{ commands: ["{command}"]{more} }}
+    message: "Run `{command}`."
+    tests:
+      - {{ trace: [{{ edit: {file} }}, {{ run: "{command}", exit: 0 }}, {{ stop: {{}} }}], expect: pass }}
+      - {{ trace: [{{ edit: {file} }}, {{ stop: {{}} }}], expect: fail }}
+"#
+        )
+    };
+    let file = if changed.contains("data") { "data/a" } else { "src/new/a" };
+    format!(
+        "ratchet: 1\nchecks:\n{}{}{extra}",
+        rule("tests", changed, file, "pnpm test", ", before: [git push]"),
+        rule("lint", r#"["docs/**"]"#, "docs/a.md", "pnpm lint", "")
+    )
+}
+
+const LINE_CHECK: &str = r#"check: { line: { pattern: "vi\\.mock" } }"#;
+const DIFF_CHECK: &str = "check: { diff: { modified_or_deleted: true } }";
+
+/// An artifact rule with this `check:`, after its `scope:` if it has one.
+fn artifact_rule(check: &str) -> String {
+    format!(
+        r#"  - id: artifact
+    kind: artifact
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
+    level: shadow
+    {check}
+    message: "No."
+"#
+    )
+}
+
+fn last_evidence(dir: &Path, session: &str, rule: &str) -> String {
+    let session = state::load_session(&state_of(dir), session).unwrap();
+    session.evidence.last().unwrap().digests[rule].clone()
+}
+
+/// The digests of a finish rule's untracked files are those of 0.8.0, so a
+/// run recorded before an update counts after it. A large file no rule covers,
+/// which is not read, is in none of them.
+#[test]
+fn the_digest_of_untracked_files_is_that_of_earlier_versions() {
+    // Recorded by `ratchet` 0.8.0 for the same files.
+    const DIGEST_080: &str = "58a2e704586536664169a5ce54450723417179bf267b79ec61da3390202c8d46";
+    for changed in [r#"["data/**"]"#, r#"["data/**", "src/**"]"#] {
+        let dir = custom_repo("untracked-digest", &finish_rules(changed, ""));
+        start(&dir, "s1");
+        write(&dir, "data/a.csv", "a,b\n1,2\n");
+        write(&dir, "data/crlf.txt", "a\r\nb\r\n");
+        write(&dir, "data/deep/er/no-newline.txt", "tail");
+        write(&dir, "data/empty", "");
+        std::fs::write(dir.join("data/nul.bin"), b"a\0b\n").unwrap();
+        // Over the size that is read: known by its size and its time.
+        write(&dir, "data/large.txt", &"line\n".repeat(300_000));
+        let large = std::fs::File::options().write(true).open(dir.join("data/large.txt")).unwrap();
+        large.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        write(&dir, "other/a.csv", &"a,b\n".repeat(9000));
+        ran(&dir, "s1", "pnpm test", true);
+        assert_eq!(last_evidence(&dir, "s1", "tests"), DIGEST_080, "{changed}");
+        write(&dir, "other/a.csv", &"c,d\n".repeat(9001));
+        ran(&dir, "s1", "pnpm test", true);
+        assert_eq!(last_evidence(&dir, "s1", "tests"), DIGEST_080, "{changed}");
+    }
+}
+
+/// A recorded test run, a `before:` command and Stop agree on the untracked
+/// files a finish rule covers, whatever other rules the plan has: tests that
+/// ran are not asked for again, and are after an edit.
+#[test]
+fn a_test_run_beside_untracked_files_is_found_by_the_gate_and_by_stop() {
+    let any = if cfg!(windows) { "exit /b 0" } else { "true" };
+    let artifacts = [
+        String::new(),
+        artifact_rule(LINE_CHECK),
+        artifact_rule(&format!("scope: {{ paths: [\"src/**\"], exclude: [\"src/new/**\"] }}\n    {DIFF_CHECK}")),
+        artifact_rule(&format!(r#"check: {{ command: "{any}" }}"#)),
+        artifact_rule(&format!(r#"scope: {{ paths: ["src/**"] }}
+    check: {{ command: "{any}" }}"#)),
+    ];
+    for changed in [r#"["**"]"#, r#"["src/**"]"#, r#"["src/new/**", "nowhere/**"]"#] {
+        for artifact in &artifacts {
+            let dir = custom_repo("untracked-calls", &finish_rules(changed, artifact));
+            start(&dir, "s1");
+            for i in 0..5 {
+                write(&dir, &format!("data/{i}.csv"), &format!("{i},b\n").repeat(5000));
+            }
+            write(&dir, "src/new/b.ts", "export const b = 1;\n");
+            let assert_held = |what: &str| {
+                let reason = deny_reason(&bash(&dir, "s1", "git push"));
+                assert!(reason.contains("rule   tests "), "{what}, {changed} {artifact}: {reason}");
+            };
+            assert_held("nothing ran yet");
+            ran(&dir, "s1", "pnpm test", true);
+            assert_eq!(bash(&dir, "s1", "git push"), HookOutput::silent(), "{changed} {artifact}");
+            assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{changed} {artifact}");
+
+            // What the other finish rule covers is its own business.
+            write(&dir, "docs/a.md", "a\n");
+            ran(&dir, "s1", "pnpm lint", true);
+            if changed != r#"["**"]"# {
+                write(&dir, "data/0.csv", "edited, and longer\n");
+                assert_eq!(bash(&dir, "s1", "git push"), HookOutput::silent(), "{changed} {artifact}");
+                assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{changed} {artifact}");
+            }
+            write(&dir, "src/new/b.ts", "export const b = 2;\n");
+            assert_held("the tests ran before the edit");
+            let blocked = stop(&dir, "s1");
+            assert!(block_message(&blocked).contains("[tests]"), "{changed} {artifact}");
+            assert!(!block_message(&blocked).contains("[lint]"), "{changed} {artifact}");
+        }
+    }
+}
+
+/// Which large untracked files Stop reads: those a finish or an artifact rule
+/// covers, at any level, and every file when a rule runs a command, since that
+/// may read any. The content changes here and the size and time do not, so that
+/// only a file that is read shows in the digest.
+#[test]
+fn stop_reads_the_untracked_files_that_a_rule_covers() {
+    let in_data = r#"scope: { paths: ["data/**"] }"#;
+    let in_src = r#"scope: { paths: ["src/**"] }"#;
+    let command = format!(r#"check: {{ command: "{}" }}"#, if cfg!(windows) { "exit /b 0" } else { "true" });
+    let artifact = |scope: &str, check: &str| artifact_rule(&format!("{scope}\n    {check}"));
+    let src = r#"["src/**"]"#;
+    let cases = [
+        ("no rule", src, String::new(), false),
+        ("a finish rule", r#"["data/**"]"#, String::new(), true),
+        ("a finish rule for every file", r#"["**"]"#, String::new(), true),
+        ("a line rule", src, artifact(in_data, LINE_CHECK), true),
+        ("a line rule for every file", src, artifact_rule(LINE_CHECK), true),
+        ("a line rule for other files", src, artifact(in_src, LINE_CHECK), false),
+        ("a diff rule", src, artifact(in_data, DIFF_CHECK), true),
+        ("a diff rule for other files", src, artifact(in_src, DIFF_CHECK), false),
+        ("a command", src, artifact_rule(&command), true),
+        ("a command for other files", src, artifact(in_src, &command), true),
+    ];
+    for (what, changed, artifact, read) in cases {
+        let dir = custom_repo("untracked-read", &finish_rules(changed, &artifact));
+        start(&dir, "s1");
+        let digest = |line: &str, lines: usize| {
+            write(&dir, "data/a.csv", &line.repeat(lines));
+            let file = std::fs::File::options().write(true).open(dir.join("data/a.csv")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+            stop(&dir, "s1");
+            state::load_session(&state_of(&dir), "s1").unwrap().stops.last().unwrap().digest.clone()
+        };
+        assert_eq!(digest("a,b\n", 9000) != digest("c,d\n", 9000), read, "{what}");
+        assert_ne!(digest("c,d\n", 9000), digest("c,d\n", 9001), "{what}: a new size always shows");
+        assert_ne!(digest("a,b\n", 9), digest("c,d\n", 9), "{what}: a small file is read");
+    }
+}
+
+/// A note no rule covers is written and then committed: nothing changed for
+/// the rules, so a hit is not in the log a second time.
+#[test]
+fn a_commit_of_a_new_file_no_rule_covers_logs_no_second_hit() {
+    let levels = Levels { npm: "enforce", yarn: "warn", mock: "warn", fresh: "shadow" };
+    let dir = repo("untracked-commit", &levels);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "notes.md", "a note\n");
+    let hits = || {
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+        state::read_events(&state_of(&dir)).unwrap().iter().filter(|e| e.kind == EventKind::ShadowHit).count()
+    };
+    assert_eq!(hits(), 1);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "a note"]);
+    assert_eq!(hits(), 1);
+}
+
 /// Review finding: `pnpm test 2>&1 | tail -5` blocked with "files changed
 /// after the last passing run" right after the agent had run the tests.
 #[test]
@@ -3766,6 +3947,72 @@ checks:
     );
 }
 
+/// The text of a Stop block is the same in every harness that can hold a
+/// turn: a rule's sentences once, all its places, and the place also when
+/// the rule does not name it.
+#[test]
+fn a_stop_block_names_every_place_in_each_harness() {
+    use ratchet_io::harness::HarnessId;
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-log
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Never leave a log call." }
+    level: enforce
+    scope: { paths: ["src/**/*.ts"] }
+    check: { line: { pattern: "console\\.log" } }
+    message: "Do not leave console.log. Use the logger instead."
+    tests: { invalid: ["console.log(1)"], valid: ["logger.info(1)"] }
+"#;
+    let dir = custom_repo("stop-block-places", yaml);
+    let hook = |harness: HarnessId, event: HookEventName| {
+        let id = format!("places-{harness:?}");
+        let payload = with(
+            common(&dir, &id, event.as_str()),
+            json!({ "conversationId": id, "conversation_id": id, "sessionId": id, "trajectory_id": id,
+                    "workspacePaths": [dir.to_str().unwrap()], "stop_hook_active": false, "source": "startup" }),
+        );
+        ratchet_hook::handle_with(event, &payload, &ratchet_hook::Options { harness, ..Default::default() })
+    };
+    let harnesses = [
+        (HarnessId::Claude, None),
+        (HarnessId::Antigravity, Some("reason")),
+        (HarnessId::Codex, Some("reason")),
+        (HarnessId::Gemini, Some("reason")),
+        (HarnessId::Cursor, Some("followup_message")),
+        (HarnessId::Copilot, Some("reason")),
+        (HarnessId::Amp, Some("userMessage")),
+        (HarnessId::OpenCode, Some("reason")),
+        // Its hook runs after the turn and cannot hold it.
+        (HarnessId::Windsurf, Some("")),
+    ];
+    for (harness, _) in harnesses {
+        hook(harness, HookEventName::SessionStart);
+    }
+    for i in 0..12 {
+        write(&dir, &format!("src/f{i:02}.ts"), "export const a = 1;\nconsole.log(a);\n");
+    }
+    let places: Vec<String> = (1..12).map(|i| format!("src/f{i:02}.ts:2")).collect();
+    let expected = format!(
+        "ratchet: 12 issues to fix before you finish\n\
+1. [no-log] src/f00.ts:2: Do not leave console.log.\n   AGENTS.md \"Never leave a log call.\" Fix: use the logger instead.\n   \
+also at {}\n\
+wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.",
+        places.join(", ")
+    );
+    for (harness, field) in harnesses {
+        let out = hook(harness, HookEventName::Stop);
+        match field {
+            None => assert_eq!((out.exit_code, out.stderr.as_str()), (2, expected.as_str())),
+            Some("") => assert_eq!(out, HookOutput::silent()),
+            Some(field) => {
+                let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("{harness:?}: {out:?}"));
+                assert_eq!(v[field], expected.as_str(), "{harness:?}: {out:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn gap5_read_and_tool_rules_work_across_all_nine_harnesses() {
     let yaml = r#"ratchet: 1
@@ -5368,4 +5615,191 @@ fn codex_capture_exit_records_the_exit_status_of_a_wrapped_test_run() {
 
     assert!(run("call-2", "0"));
     assert_eq!(stop(), HookOutput::silent());
+}
+
+/// A repository with one command check (or two) that writes a line to
+/// `out/<id>.runs` each time it runs; `out/` is ignored. `cmd` gives what it
+/// does after that, as `(sh, cmd.exe)`. The session has started and one file
+/// has changed.
+fn counted_checks(name: &str, checks: &[(&str, &str, &str, (&str, &str))]) -> PathBuf {
+    let mut yaml = String::from("ratchet: 1\nchecks:\n");
+    for (id, level, extra, (sh, cmd)) in checks {
+        let run = if cfg!(windows) {
+            format!(r"(echo x)>>out\{id}.runs& {cmd}")
+        } else {
+            format!("echo x >> out/{id}.runs; {sh}")
+        };
+        yaml.push_str(&format!(
+            r#"  - id: {id}
+    kind: artifact
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
+    level: {level}
+{extra}    check: {{ command: {{ run: '{run}', timeout_secs: 5 }} }}
+    message: "{id} failed."
+"#
+        ));
+    }
+    let dir = custom_repo(name, &yaml);
+    write(&dir, ".gitignore", "out/\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "ignore out"]);
+    write(&dir, "out/keep", "");
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    dir
+}
+
+fn runs_of(dir: &Path, id: &str) -> usize {
+    std::fs::read_to_string(dir.join("out").join(format!("{id}.runs"))).unwrap_or_default().lines().count()
+}
+
+fn open_at_last_stop(dir: &Path) -> Vec<String> {
+    state::load_session(&state_of(dir), "s1").unwrap().stops.last().unwrap().rule_ids.clone()
+}
+
+const FAILS: (&str, &str) = ("exit 1", "exit /b 1");
+/// Passes until the ignored file `out/now` exists.
+const FAILS_ON_FLAG: (&str, &str) = ("test ! -e out/now", r"if exist out\now exit /b 1");
+
+/// A warning is shown once per session and logged once per state of the
+/// tree, so its command is not run again while nothing has changed. The next
+/// change runs it, and a new session gets its own warning.
+#[test]
+fn a_shown_warning_does_not_run_its_command_again_on_an_unchanged_tree() {
+    for level in ["warn", "ask"] {
+        let dir = counted_checks(&format!("warn-once-{level}"), &[("slow-lint", level, "", FAILS)]);
+        let hits = || state::read_events(&state_of(&dir)).unwrap().iter().filter(|e| e.rule_id.is_some()).count();
+        let first = stop(&dir, "s1");
+        assert!(system_message(&first).contains("slow-lint failed"), "{level}: {first:?}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (1, 1), "{level}");
+        for _ in 0..3 {
+            assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+            assert_eq!(open_at_last_stop(&dir), ["slow-lint"], "{level}: the rule stays open");
+        }
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (1, 1), "{level}");
+
+        // Tracked or not, a change runs it again, and the hit is logged.
+        write(&dir, "src/a.ts", "export const a = 3;\n");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (2, 2), "{level}");
+        write(&dir, "notes.txt", "new\n");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (3, 3), "{level}");
+
+        start(&dir, "s2");
+        write(&dir, "src/a.ts", "export const a = 4;\n");
+        assert!(system_message(&stop(&dir, "s2")).contains("slow-lint failed"), "{level}");
+    }
+}
+
+/// A commit moves no file, but a check may ask about it: it runs again, and
+/// when it passes nothing is open any more, so the checks beside it are done
+/// for this state of the tree.
+#[test]
+fn a_commit_runs_the_check_of_a_shown_warning_again() {
+    let uncommitted = ("git diff --quiet HEAD -- src", "git diff --quiet HEAD -- src");
+    let dir = counted_checks(
+        "warn-once-commit",
+        &[("committed", "warn", "", uncommitted), ("strict", "enforce", "", ("exit 0", "exit /b 0"))],
+    );
+    let runs = || (runs_of(&dir, "committed"), runs_of(&dir, "strict"));
+    assert!(system_message(&stop(&dir, "s1")).contains("committed failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (1, 2));
+
+    git(&dir, &["commit", "-qam", "work"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!((runs(), open_at_last_stop(&dir)), ((2, 3), vec![]));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (2, 3), "nothing is open");
+}
+
+/// A rule can be raised to `enforce` with no change in the repository, as in
+/// a personal rule file. Its warning was shown, but the block was not: the
+/// check runs and blocks.
+#[test]
+fn a_shown_warning_raised_to_enforce_blocks_at_the_next_stop() {
+    let dir = counted_checks("warn-once-raised", &[("slow-lint", "warn", "", FAILS)]);
+    assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs_of(&dir, "slow-lint"), 1);
+
+    let mut cache = ratchet_io::plan::build_cache(&dir).unwrap();
+    let ratchet_io::plan::CachedPlan::Ready { ref mut plan, .. } = cache.result else { panic!("expected Ready cache") };
+    plan.rules.iter_mut().find(|r| r.id == "slow-lint").unwrap().level = ratchet_core::types::Level::Enforce;
+    ratchet_io::plan::write_cache(&state_of(&dir), &cache).unwrap();
+    assert!(block_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(runs_of(&dir, "slow-lint"), 2);
+}
+
+/// Only the check whose warning was shown is left out. An enforced check
+/// beside it runs at each Stop, and so does a warn check that passed: what
+/// they find is still to be told.
+#[test]
+fn checks_beside_a_shown_warning_run_at_each_stop() {
+    for (level, told) in [("enforce", 2), ("warn", 0)] {
+        let dir = counted_checks(
+            &format!("warn-once-beside-{level}"),
+            &[("slow-lint", "warn", "", FAILS), ("other", level, "", FAILS_ON_FLAG)],
+        );
+        assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+        assert_eq!((runs_of(&dir, "slow-lint"), runs_of(&dir, "other")), (1, 2), "{level}");
+
+        write(&dir, "out/now", "");
+        let out = stop(&dir, "s1");
+        assert_eq!(out.exit_code, told, "{level}: {out:?}");
+        assert!(format!("{}{}", out.stdout, out.stderr).contains("other failed"), "{level}: {out:?}");
+        assert_eq!(open_at_last_stop(&dir), ["other", "slow-lint"]);
+        assert_eq!(runs_of(&dir, "other"), 3, "{level}");
+    }
+
+    // An enforced check that fails is asked again each time: the problem may
+    // be gone.
+    let dir = counted_checks("enforce-each-stop", &[("strict", "enforce", "", FAILS)]);
+    assert!(block_message(&stop(&dir, "s1")).contains("strict failed"));
+    for _ in 0..2 {
+        assert!(system_message(&stop(&dir, "s1")).contains("still open (strict)"));
+    }
+    assert_eq!(runs_of(&dir, "strict"), 3);
+}
+
+/// A block does not carry warnings, so a warning held back by one has not
+/// been shown: its check runs again and the line comes with the next Stop.
+#[test]
+fn a_warning_held_back_by_a_block_is_still_shown() {
+    let dir = counted_checks(
+        "warn-once-held-back",
+        &[("slow-lint", "warn", "", FAILS), ("strict", "enforce", "", FAILS)],
+    );
+    let first = stop(&dir, "s1");
+    assert!(!block_message(&first).contains("slow-lint"), "{first:?}");
+    assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(runs_of(&dir, "slow-lint"), 2);
+    assert!(!system_message(&stop(&dir, "s1")).contains("slow-lint"));
+    assert_eq!((runs_of(&dir, "slow-lint"), runs_of(&dir, "strict")), (2, 3));
+}
+
+/// With `fail_closed` a check that cannot finish blocks, at any level above
+/// shadow, on the rule itself or through another rule of the plan. Such a
+/// check runs at each Stop.
+#[test]
+fn a_fail_closed_plan_runs_its_warn_checks_at_each_stop() {
+    let hangs_on_flag = ("test -e out/now && sleep 8; exit 1", r"(if exist out\now ping -n 9 127.0.0.1 >nul)& exit /b 1");
+    let closed = "    fail_closed: true\n";
+    let cases = [
+        ("own", vec![("slow-lint", "warn", closed, hangs_on_flag)]),
+        ("plan", vec![("slow-lint", "warn", "", hangs_on_flag), ("other", "warn", closed, ("exit 0", "exit /b 0"))]),
+    ];
+    for (name, checks) in cases {
+        let dir = counted_checks(&format!("warn-once-closed-{name}"), &checks);
+        let yaml = std::fs::read_to_string(dir.join(".ratchet/checks.yaml")).unwrap();
+        write(&dir, ".ratchet/checks.yaml", &yaml.replace("timeout_secs: 5", "timeout_secs: 4"));
+        assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"), "{name}");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{name}");
+        assert_eq!(runs_of(&dir, "slow-lint"), 2, "{name}");
+        write(&dir, "out/now", "");
+        let out = stop(&dir, "s1");
+        assert!(block_message(&out).contains("fail-closed: timed out"), "{name}: {out:?}");
+    }
 }

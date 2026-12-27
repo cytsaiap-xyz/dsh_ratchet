@@ -12,21 +12,27 @@ mod common;
 mod alias_and_guard;
 mod approve_and_ask;
 mod block_rules;
+mod changed_lines;
 #[cfg(unix)]
 mod check_script;
 mod evals;
+mod event_log;
 #[cfg(unix)]
 mod fresh_worktree;
 #[cfg(unix)]
 mod history_out_of_time;
+mod ignored_files;
 mod launch_polish;
 mod lint;
+mod lint_fix_rules;
 mod lint_gaps;
 #[cfg(unix)]
 mod model_test;
 #[cfg(unix)]
 mod partial_clones;
 mod patch_by_name;
+#[cfg(unix)]
+mod pre_commit_hooks;
 mod random_input;
 mod release_pipeline;
 #[cfg(unix)]
@@ -34,6 +40,7 @@ mod review_fixes;
 mod seamless_cli;
 #[cfg(unix)]
 mod slow_hooks;
+mod stalled_downloads;
 mod universal_harnesses;
 mod update;
 mod user_guidance;

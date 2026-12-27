@@ -19,7 +19,7 @@ The loop and where it lives:
 | `ratchet-core` | Pure logic, no IO: shared types, action matching, artifact line/diff evaluation, freshness decision, Stop decision, message rendering | none first-party |
 | `ratchet-shell` | Pure shell lexer producing `core::SimpleCommand` | core |
 | `ratchet-syntax` | Pure parsers: strict `checks.yaml` to `Plan`, YAML writer, level edits, no-weaken diff, guidance sentence splitting; the skill scanner, block grammar, shorthand to `Rule`, scenarios and in-block level edits (`skill.rs`) | core |
-| `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), the checked-out branch read from git's files (`branch.rs`), watchdog | core, syntax |
+| `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), the checked-out branch read from git's files (`branch.rs`), file systems where every call waits (`waits.rs`), watchdog | core, syntax |
 | `ratchet-hook` | Hook event handlers with the exit discipline | core, shell, syntax, io |
 | `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, shell, io |
 | `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint/` is `ratchet lint` | all |
@@ -106,7 +106,7 @@ pub fn sanitize(s: &str) -> String;
 pub fn truncate_bytes(s: &str, max: usize) -> String;
 pub fn source_ref(source: &str, line: Option<u32>) -> String;
 pub fn render_deny(finding: &Finding) -> String;            // <= 600 bytes
-pub fn render_stop_block(findings: &[Finding]) -> String;   // <= 1500 bytes, <= 5 findings
+pub fn render_stop_block(findings: &[Finding]) -> String;   // <= 1500 bytes, <= 5 entries; one rule's places share an entry
 pub fn render_warn_line(finding: &Finding) -> String;
 pub fn render_question_line(rule_id: &str) -> String;
 pub fn render_still_open_line(findings: &[Finding]) -> String;
@@ -159,7 +159,9 @@ pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 // state.rs
 pub fn now_secs() -> u64;                                   // implemented
 pub fn append_event(state_dir: &Path, event: &Event) -> Result<()>;
+pub fn append_events(state_dir: &Path, events: impl IntoIterator<Item = Event>) -> Result<()>; // several lines to an append
 pub fn read_events(state_dir: &Path) -> Result<Vec<Event>>;
+pub fn read_events_back(state_dir: &Path, since: u64, each: impl FnMut(Event) -> ControlFlow<()>) -> Result<()>; // newest first, from the end of the file
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()>;
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState>;
 pub fn list_sessions(state_dir: &Path) -> Result<Vec<String>>;
@@ -215,9 +217,9 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 - PreToolUse: `HookEvent::parse` -> `ToolCall::from_payload` -> Bash: `ratchet_shell::parse` -> `action::evaluate_command`; write tools: `paths::repo_relative` -> `action::evaluate_write` -> `action::decide_action` -> `HookOutput`.
 - PreToolUse, `on_branch` and `before`: findings of `on_branch` rules go through `core::branch::retain_on_branch`, which follows the line's switches and asks `io::branch::Checkouts` for the rest (files only; `git` for a reftable repository). `freshness::gated_commands` picks the commands a finish rule comes `before`; only when there is one, `stop::gated_findings` compares the session's changes with its test runs as Stop does, under a longer deadline (`runtime::gate_deadline`: 600 ms for `git`, 750 ms in all).
 - PostToolUse / PostToolUseFailure (Bash): `ratchet_shell::parse` -> `git::session_changes` -> `freshness::evidence_with_output` (streams: `tool_response.stdout`, `stderr`; none on failure), or `freshness::evidence_with_unknown_exit` when an adapter set `ratchet_exit_status_unknown` on the translated response (Codex, a `PostToolUse` with neither an error nor an exit status) -> `state::append_session(Evidence)`.
-- Stop: `state::load_session` -> `git::session_changes` -> `artifact::evaluate_artifacts` + `freshness::evaluate_freshness` -> `stop::decide_stop` (digest = `freshness::scope_digest(changes, &[], &[])`) -> `HookOutput`, then `append_session(Stop)`.
+- Stop: `state::load_session` -> `git::session_changes` -> `artifact::evaluate_artifacts` (in a sparse checkout of a clone made with `--filter`, when a rule reads a file that is not checked out or finds a line in an added file that may have been moved: `git::tell_lines` under a longer deadline (`runtime::fetch_deadline`: 1.8 s for `git`, 2 s in all) and once more; without an answer the rest is judged) + `freshness::evaluate_freshness` -> `stop::decide_stop` (digest = `freshness::scope_digest(changes, &[], &[])`) -> `HookOutput`, then `append_session(Stop)`. All three calls read an untracked file of more than 16 KiB only where its content decides something: a file a finish rule covers, at Stop also one an artifact rule covers, and every file when a rule runs a `command:`.
 - Every hook: `plan::load_session_plan` reads `<state_dir>/plan.cache.json`, stats each recorded input, and rebuilds (discover, scan, compile leniently) only when one changed; then `overrides.json` is applied (`ratchet wrong`, `force_level`).
-- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git cat-file`); `git::range_changes(merge_base, head)` -> `CompiledArtifactSet::evaluate_changes` with the base plan (a patch of only the files a line rule reads, the rest from `git diff --raw`); `weaken::weakenings(base, head)`.
+- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git cat-file`); `git::range_changes(merge_base, head)` -> `CompiledArtifactSet::evaluate_changes` with the base plan (a patch of only the files a line rule reads, and of the added and deleted ones where `-M` could pair them, the rest from `git diff --raw`); `weaken::weakenings(base, head)`.
 - Lint: `skills` discovery (or the path arguments) -> `skill::parse_skill_file` / `compile_file` -> per-rule examples through `commands::example_hit` -> diagnostics sorted by file, line, column, code.
 - Model test: `load_plan` -> for each scenario x model x arm x run: `sandbox::prepare_at` (copy, baseline commit, `setup:`, `force_level`, hooks file) -> `driver::run_agent_guarded` -> `verdict::judge` (events, last Stop record, `evaluate_artifacts` over the sandbox diff) -> `report`.
 
@@ -232,16 +234,19 @@ State directory: `$RATCHET_STATE_DIR/<repo-id>` (tests), else `$XDG_STATE_HOME/r
 ```text
 events.jsonl                 one Event per line: {"ts","kind","session_id","surface","rule_id","detail","duration_ms"?}
                              kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
+events.lock                  held by the one hook that prunes the log at 48 MB or moves it away; appends do not look at it. After 10 s it counts as left behind
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
 plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6
 plan.failed                  process id of the last hook that could not write the plan it compiled, as on a full disk; removed when a plan is written
-git-index-<mtime>-<size>     copy of the git index that git has refreshed; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree
-git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read it stays, and counts for a minute
+git-index-<mtime>-<size>     copy of the git index in which no file is in doubt; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree: before the diff where the times of the files are enough, else by git after it. Not used once settings or attributes changed: where there is a `.git/info/attributes`, its time is part of the name. A hook that makes one removes those of other repositories after 14 days
+git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read, or that is of no use since a `.gitattributes` changed, it stays, and counts for a minute
+git-index.renew              the same for the hook that has git renew a copy, after its own diff and with time to spare, once files have a new time and the old content
+git-index-tmp-*              a second name of a copy, or one in the making, for a single git; one that a killed hook left is removed when the next copy is made
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
-                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
+                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?,"head"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
 sessions/<session-id>.warned keys known to be among the "warned" lines, so that a notice already shown costs no read of the session file

@@ -29,7 +29,8 @@ pub const MAX_CHECKS_BYTES: usize = 256 * 1024;
 pub const DENY_MAX_BYTES: usize = 600;
 /// A Stop block message is at most this many bytes.
 pub const STOP_MAX_BYTES: usize = 1500;
-/// A block message carries at most this many findings, then "and N more".
+/// A block message has at most this many entries (the places of one rule
+/// share an entry), then "and N more".
 pub const MAX_FINDINGS_PER_MESSAGE: usize = 5;
 /// Internal errors or overruns in one session that trip the circuit breaker.
 pub const BREAKER_THRESHOLD: u32 = 3;
@@ -259,7 +260,7 @@ mod tests {
         let s = SessionState::from_entries([
             SessionEntry::Base(SessionRecord { session_id: "s".into(), base: "a".into(), started_at: 1, started_at_ms: 0, late: false }),
             SessionEntry::Warned { key: "r1".into() },
-            SessionEntry::Stop(StopRecord { ts: 2, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec!["k2".into()], continued: true }),
+            SessionEntry::Stop(StopRecord { ts: 2, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec!["k2".into()], continued: true, head: "h".into() }),
             SessionEntry::Rebase { base: "b".into(), ts: 3 },
         ]);
         assert_eq!(s.record.unwrap().base, "b");

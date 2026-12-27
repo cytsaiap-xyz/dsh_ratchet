@@ -33,7 +33,8 @@ bad: edit src/a.rs -> run git push
 const SESSIONS: [&str; 4] = ["s1", "s2", "s3", "s4"];
 
 /// A repository with 2 MB of files as old as its index, one of them edited
-/// since, and a `git` that first looks at `$GIT_SHIM`.
+/// since, and a `git` that first looks at `$GIT_SHIM`. As before git 2.36,
+/// `core.fsmonitor=false` is a hook of that name to it.
 struct Fresh {
     repo: TestRepo,
     path: String,
@@ -56,6 +57,8 @@ fn fresh(tag: &str) -> Fresh {
     }
     repo.git(&["update-index", "-q", "--refresh"]);
     touch(&repo.path().join(".git/index"));
+    // No copy is kept in the second the files were changed in.
+    std::thread::sleep(Duration::from_millis(1100));
 
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("git")).find(|p| p.is_file()).unwrap();
     let bin = repo.base.join("bin");
@@ -64,10 +67,11 @@ fn fresh(tag: &str) -> Fresh {
     let shim = format!(
         "#!/bin/sh\n\
          case \"$GIT_INDEX_FILE $*\" in\n\
-         /*update-index*) echo made >> '{log}'; [ \"$GIT_SHIM\" = slow ] && exec sleep 60; [ \"$GIT_SHIM\" = old ] && exit 129; sleep 0.3 ;;\n\
+         /*--force-write-index*) echo made >> '{log}'; [ \"$GIT_SHIM\" = slow ] && exec sleep 60; [ \"$GIT_SHIM\" = old ] && exit 129; sleep 0.3 ;;\n\
          /*' diff '*) echo used >> '{log}'; [ \"$GIT_SHIM\" = gone ] && rm -f \"$GIT_INDEX_FILE\" ;;\n\
          ' '*' diff '*) [ \"$GIT_SHIM\" = heavy ] && sleep 2 ;;\n\
          esac\n\
+         for arg; do shift; [ \"$arg\" = core.fsmonitor=false ] && arg=core.fsmonitor=no-such-hook; set -- \"$@\" \"$arg\"; done\n\
          exec '{real}' \"$@\"\n",
         log = log.display(),
         real = real.display(),
