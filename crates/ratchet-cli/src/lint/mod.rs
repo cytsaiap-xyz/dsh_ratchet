@@ -2135,6 +2135,22 @@ mod tests {
         assert_eq!(facts.ignored_calls.load(Ordering::SeqCst), 0, "must not spawn git check-ignore for existing links");
     }
 
+    /// The text of an embedded image was taken for a path that is missing, and
+    /// git was asked about every folder in it.
+    #[test]
+    fn an_embedded_image_is_not_a_missing_file() {
+        let image = "iVBORw0KGgo/AAAA/BBBB+CC".repeat(100);
+        let text = format!(
+            "# Repo\n\n![a](data:image/png;base64,{image}==) ![b](DATA:image/png;base64,{image}) ![c](<data:image/gif;base64,{image}>)\n\n\
+             [gone](docs/gone.md), [folder](data/gone.md), [file](data.md), [short](d.md)\n"
+        );
+        for rel in ["AGENTS.md", "skills/pdf/SKILL.md"] {
+            let broken: Vec<String> = check_broken_links_and_includes(&in_repo(rel, &text), &repo()).into_iter().map(|d| d.message).collect();
+            let missing = |path: &str| format!("broken link `{path}` does not exist");
+            assert_eq!(broken, [missing("docs/gone.md"), missing("data/gone.md"), missing("data.md"), missing("d.md")], "{rel}");
+        }
+    }
+
     #[test]
     fn a_files_missing_paths_are_asked_about_together() {
         use std::sync::atomic::{AtomicUsize, Ordering};
