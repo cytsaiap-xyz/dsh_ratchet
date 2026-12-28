@@ -912,35 +912,39 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
                 i = next;
             }
             b'`' => {
-                let mut inner: Vec<u8> = Vec::new();
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < b.len() {
-                    match b[j] {
-                        b'\\' if matches!(b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
-                            inner.push(b[j + 1]);
-                            j += 2;
-                        }
-                        b'`' => {
-                            closed = true;
-                            break;
-                        }
-                        c => {
-                            inner.push(c);
-                            j += 1;
-                        }
-                    }
-                }
-                if !closed {
-                    opaque.insert(Opaque::Unterminated);
-                }
-                subs.push(lossy(inner));
-                i = j + 1;
+                let (inner, end) = backtick_script(b, i + 1, opaque);
+                subs.push(inner);
+                i = end + 1;
             }
             _ => i += 1,
         }
     }
     subs
+}
+
+/// The script of the backticks that open before `from`, and where they
+/// close. A backslash escapes a backtick, itself and `$` in it.
+fn backtick_script(b: &[u8], from: usize, opaque: &mut BTreeSet<Opaque>) -> (String, usize) {
+    let mut inner: Vec<u8> = Vec::new();
+    let mut j = from;
+    loop {
+        match b.get(j) {
+            None => {
+                opaque.insert(Opaque::Unterminated);
+                break;
+            }
+            Some(b'\\') if matches!(b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
+                inner.push(b[j + 1]);
+                j += 2;
+            }
+            Some(b'`') => break,
+            Some(c) => {
+                inner.push(*c);
+                j += 1;
+            }
+        }
+    }
+    (lossy(inner), j)
 }
 
 /// The bytes bash 5 makes of the text between `$'` and its closing quote,
@@ -1368,37 +1372,18 @@ impl<'a> Tokenizer<'a> {
                         // Arithmetic expansion `$(( ... ))`: not a command
                         // substitution, so do not emit arithmetic operands as
                         // fake commands.
-                        let inner = self.slice(i + 3, end);
-                        self.raw_dynamic(i, end + 2);
-                        if inner.contains("$(") || inner.contains('`') {
-                            self.word().subs.push(inner.to_owned());
-                        }
-                        self.i = end + 2;
+                        self.expansion(i + 3, end, end + 2);
                         return;
                     }
                 }
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
-                if !ok {
-                    self.opaque.insert(Opaque::Unterminated);
-                }
-                let inner = self.slice(i + 2, end).to_owned();
-                self.raw_dynamic(i, end + 1);
-                self.word().subs.push(inner);
-                self.i = (end + 1).min(self.b.len());
+                self.substitution();
             }
             Some(b'{') => {
                 let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
-                let inner = self.slice(i + 2, end);
-                // `${x:-$(cmd)}`: lex the body so the substitution is seen.
-                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
-                self.raw_dynamic(i, end + 1);
-                if let Some(sub) = sub {
-                    self.word().subs.push(sub);
-                }
-                self.i = (end + 1).min(self.b.len());
+                self.expansion(i + 2, end, end + 1);
             }
             Some(b'\'') if !in_dq => self.ansi_c(),
             Some(b'"') if !in_dq => self.i += 1,
@@ -1424,36 +1409,25 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn backtick(&mut self) {
-        let start = self.i + 1;
-        let mut j = start;
-        let mut inner: Vec<u8> = Vec::new();
-        let mut closed = false;
-        while j < self.b.len() {
-            match self.b[j] {
-                b'\\' if matches!(self.b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
-                    inner.push(self.b[j + 1]);
-                    j += 2;
-                }
-                b'`' => {
-                    closed = true;
-                    break;
-                }
-                c => {
-                    inner.push(c);
-                    j += 1;
-                }
-            }
-        }
-        if !closed {
-            self.opaque.insert(Opaque::Unterminated);
-        }
-        self.raw_dynamic(self.i, j + 1);
-        self.word().subs.push(lossy(inner));
-        self.i = (j + 1).min(self.b.len());
+        let (inner, end) = backtick_script(self.b, self.i + 1, self.opaque);
+        self.raw_dynamic(self.i, end + 1);
+        self.word().subs.push(inner);
+        self.i = (end + 1).min(self.b.len());
     }
 
-    /// `<( ... )` / `>( ... )` at `self.i`.
-    fn process_substitution(&mut self) {
+    /// `$(( ... ))` or `${ ... }` at `self.i`, up to `next`, with its body at
+    /// `from..to`. `${x:-$(cmd)}`: lex the body so the substitution is seen.
+    fn expansion(&mut self, from: usize, to: usize, next: usize) {
+        let inner = self.slice(from, to);
+        self.raw_dynamic(self.i, next);
+        if inner.contains("$(") || inner.contains('`') {
+            self.word().subs.push(inner.to_owned());
+        }
+        self.i = next.min(self.b.len());
+    }
+
+    /// `$( ... )`, `<( ... )`, `>( ... )` or `=( ... )` at `self.i`.
+    fn substitution(&mut self) {
         let i = self.i;
         let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
         if !ok {
@@ -1476,7 +1450,7 @@ impl<'a> Tokenizer<'a> {
         let n1 = self.b.get(self.i + 1).copied();
         let n2 = self.b.get(self.i + 2).copied();
         if n1 == Some(b'(') {
-            self.process_substitution();
+            self.substitution();
             return;
         }
         self.broken_array = self.in_array;
@@ -1554,7 +1528,7 @@ impl<'a> Tokenizer<'a> {
                 b'(' if self.in_array && self.w.as_ref().is_some_and(|w| w.bytes == b"=") => {
                     // zsh's `=(cmd)`: the file `cmd` prints to.
                     self.i -= 1;
-                    self.process_substitution();
+                    self.substitution();
                 }
                 // Part of a pattern (`@(a|b)`, `*(#qN)`).
                 b'(' if self.in_array && self.w.is_some() => {
