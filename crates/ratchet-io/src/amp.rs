@@ -393,35 +393,7 @@ pub fn status(root: &Path) -> Result<HookStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::plan_from_bytes;
-    use crate::testutil::{temp_dir, write};
-
-    const ACTION: &str = r#"
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Never use npm." }
-    level: enforce
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-"#;
-    const FRESH: &str = r#"
-  - id: tests-fresh
-    kind: freshness
-    from: { source: AGENTS.md, quote: "pnpm test must pass." }
-    level: enforce
-    when: { changed: ["src/**/*.ts"] }
-    require: { commands: ["pnpm test"], accept_scoped: false }
-    message: "Run pnpm test."
-    tests:
-      - { trace: [{ edit: src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
-      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: src/a.ts }, { stop: {} }], expect: fail }
-"#;
-
-    fn plan(rules: &[&str]) -> Plan {
-        let text = format!("ratchet: 1\nchecks:\n{}", rules.concat());
-        plan_from_bytes(text.as_bytes(), &|_| None).unwrap().plan
-    }
+    use crate::testutil::{plan, temp_dir, write, ACTION, FRESH};
 
     #[test]
     fn generates_zero_dep_bun_plugin_with_headers_and_all_events() {
