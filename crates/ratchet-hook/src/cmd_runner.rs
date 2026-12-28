@@ -1,6 +1,6 @@
 //! Bounded command execution for `ArtifactCheck::Command` rules at `Stop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 #[cfg(unix)]
 use std::io::Write;
@@ -166,8 +166,25 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
     CmdCheckOutcome::Failed { code: status.code(), snippet: format_cmd_snippet(&stdout, &stderr) }
 }
 
-pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, changes: &ChangeSet) -> Vec<Finding> {
+/// Runs the command checks whose scope has a change, one after the other.
+/// Returns the findings, and the ids of the rules in `shown` whose command
+/// was not run again.
+///
+/// `shown` holds the rules that were open at the last Stop, on the same
+/// changes and the same HEAD, and whose warning the user has seen in this session. For those a
+/// `warn` or `ask` command has nothing left to tell: its line comes once per
+/// session, and its hit is logged once per state of the tree. That is why it
+/// is left out, not that its answer could not have changed. So an `enforce`
+/// check is never left out here, nor any check while a rule of the plan is
+/// `fail_closed`: there a command that cannot finish blocks.
+pub(crate) fn evaluate_artifact_commands(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    changes: &ChangeSet,
+    shown: &BTreeSet<&str>,
+) -> (Vec<Finding>, Vec<String>) {
     let mut findings = Vec::new();
+    let mut not_repeated = Vec::new();
     let plan_fail_closed = ctx.plan.has_fail_closed();
     for rule in ctx.plan.rules_of(Kind::Artifact) {
         let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
@@ -182,6 +199,14 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
             && !changes.files.is_empty()
             && !changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
         {
+            continue;
+        }
+        if matches!(rule.level, Level::Warn | Level::Ask)
+            && !rule.fail_closed
+            && !plan_fail_closed
+            && shown.contains(rule.id.as_str())
+        {
+            not_repeated.push(rule.id.clone());
             continue;
         }
         let timeout_secs = check
@@ -209,8 +234,9 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
         }
         let mut vars: BTreeMap<&str, String> = BTreeMap::new();
         vars.insert("command", check.command.clone());
-        match outcome {
-            CmdCheckOutcome::Passed => {}
+        // How a command without a result ended, for the log and for the agent.
+        let (logged, told) = match outcome {
+            CmdCheckOutcome::Passed => continue,
             CmdCheckOutcome::Failed { code, snippet } => {
                 if let Some(c) = code {
                     vars.insert("exit_code", c.to_string());
@@ -250,54 +276,32 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                     heuristic: false,
                     hidden_write: false,
                 });
+                continue;
             }
-            CmdCheckOutcome::TimedOut(secs) => {
-                let detail = format!("command check `{}` timed out after {secs}s", check.command);
-                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
-                    let base = render::render_template(&rule.message, &vars);
-                    findings.push(Finding {
-                        rule_id: rule.id.clone(),
-                        kind: Kind::Artifact,
-                        level: rule.level.max(Level::Enforce),
-                        message: format!("{base} (fail-closed: timed out after {secs}s)"),
-                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
-                        source: rule.from.source.clone(),
-                        source_line: rule.from.line,
-                        quote: rule.from.quote.clone(),
-                        path: None,
-                        line: None,
-                        observed: Some(check.command.clone()),
-                        heuristic: false,
-                        hidden_write: false,
-                    });
-                } else {
-                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
-                }
-            }
-            CmdCheckOutcome::SpawnError(err) => {
-                let detail = format!("command check `{}` failed to start: {err}", check.command);
-                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
-                    let base = render::render_template(&rule.message, &vars);
-                    findings.push(Finding {
-                        rule_id: rule.id.clone(),
-                        kind: Kind::Artifact,
-                        level: rule.level.max(Level::Enforce),
-                        message: format!("{base} (fail-closed: failed to run command: {err})"),
-                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
-                        source: rule.from.source.clone(),
-                        source_line: rule.from.line,
-                        quote: rule.from.quote.clone(),
-                        path: None,
-                        line: None,
-                        observed: Some(check.command.clone()),
-                        heuristic: false,
-                        hidden_write: false,
-                    });
-                } else {
-                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
-                }
-            }
+            CmdCheckOutcome::TimedOut(secs) => (format!("timed out after {secs}s"), format!("timed out after {secs}s")),
+            CmdCheckOutcome::SpawnError(err) => (format!("failed to start: {err}"), format!("failed to run command: {err}")),
+        };
+        if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
+            let base = render::render_template(&rule.message, &vars);
+            findings.push(Finding {
+                rule_id: rule.id.clone(),
+                kind: Kind::Artifact,
+                level: rule.level.max(Level::Enforce),
+                message: format!("{base} (fail-closed: {told})"),
+                fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
+                source: rule.from.source.clone(),
+                source_line: rule.from.line,
+                quote: rule.from.quote.clone(),
+                path: None,
+                line: None,
+                observed: Some(check.command.clone()),
+                heuristic: false,
+                hidden_write: false,
+            });
+        } else {
+            let detail = format!("command check `{}` {logged}", check.command);
+            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
         }
     }
-    findings
+    (findings, not_repeated)
 }

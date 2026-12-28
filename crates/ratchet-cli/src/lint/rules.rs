@@ -221,14 +221,16 @@ struct Probe {
     label: String,
     pos: Pos,
     /// `Some(true)` when the rule catches it; `None` when it cannot be
-    /// evaluated.
+    /// evaluated, or was not to be.
     hit: Option<bool>,
     /// The example as a string other rules can be asked about (E005).
     text: Option<String>,
 }
 
-fn probes(rule: &BlockRule) -> Vec<Probe> {
+/// The examples of `rule`; `evaluate` asks the rule about each of them.
+fn probes(rule: &BlockRule, evaluate: bool) -> Vec<Probe> {
     let r = &rule.rule;
+    let hit = |text: &str| if evaluate { example_hit(r, text) } else { None };
     if matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Unsupported { .. })) {
         return Vec::new();
     }
@@ -236,12 +238,12 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
         return rule
             .examples
             .iter()
-            .map(|e| Probe { bad: e.bad, label: clip(&e.text, 100), pos: e.pos, hit: example_hit(r, &e.text), text: Some(e.text.clone()) })
+            .map(|e| Probe { bad: e.bad, label: clip(&e.text, 100), pos: e.pos, hit: hit(&e.text), text: Some(e.text.clone()) })
             .collect();
     }
     // A `kind:` block: its fixtures are in `tests`, without positions.
     let pos = Pos::new(rule_line(rule), 1);
-    let text_probe = |bad: bool, s: &String| Probe { bad, label: clip(s, 100), pos, hit: example_hit(r, s), text: Some(s.clone()) };
+    let text_probe = |bad: bool, s: &String| Probe { bad, label: clip(s, 100), pos, hit: hit(s), text: Some(s.clone()) };
     match &r.tests {
         Fixtures::None => Vec::new(),
         Fixtures::Action { matching, no_match } => {
@@ -257,7 +259,7 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
                 bad: f.expect == Expect::Fail,
                 label: format!("diff fixture {}", i + 1),
                 pos,
-                hit: matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Diff(_))).then(|| artifact::diff_rule_fails(r, f)),
+                hit: (evaluate && matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Diff(_)))).then(|| artifact::diff_rule_fails(r, f)),
                 text: None,
             })
             .collect(),
@@ -268,7 +270,7 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
                 bad: f.expect == Expect::Fail,
                 label: format!("trace fixture {}", i + 1),
                 pos,
-                hit: matches!(r.spec, RuleSpec::Freshness(_)).then(|| freshness::trace_fails(r, f, &|s| ratchet_shell::parse(s))),
+                hit: (evaluate && matches!(r.spec, RuleSpec::Freshness(_))).then(|| freshness::trace_fails(r, f, &|s| ratchet_shell::parse(s))),
                 text: None,
             })
             .collect(),
@@ -284,7 +286,7 @@ pub fn check_examples(file: &str, rule: &BlockRule) -> (Vec<Diagnostic>, usize) 
     let mut ran = 0;
     let (mut oks, mut bads) = (0, 0);
     let unsupported = matches!(rule.rule.spec, RuleSpec::Artifact(ArtifactCheck::Unsupported { .. }));
-    for probe in probes(rule) {
+    for probe in probes(rule, true) {
         if probe.bad {
             bads += 1;
         } else {
@@ -410,15 +412,15 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
     for group in groups(input) {
         // (rule, where it is defined, its shape, what it matches with)
         let mut catchers: Vec<(&Rule, String, Shape, ExampleMatcher)> = Vec::new();
-        // (rule, diag_file, default_pos, fix_pos, require_pos, place)
-        let mut all_rules: Vec<(&Rule, &str, Pos, Pos, Pos, String)> = Vec::new();
+        // (rule, diag_file, fix_pos, require_pos, place)
+        let mut all_rules: Vec<(&Rule, &str, Pos, Pos, String)> = Vec::new();
 
         for rule in group.sidecar {
             let place = paths::CHECKS_FILE.to_owned();
             if let Some(shape) = shape(rule).filter(|_| branches_of(rule).is_empty()) {
                 catchers.push((rule, place.clone(), shape, ExampleMatcher::new(rule)));
             }
-            all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), Pos::new(1, 1), place));
+            all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), place));
         }
         for file in &group.files {
             for rule in &file.compiled.rules {
@@ -426,10 +428,9 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                 if let Some(shape) = shape(&rule.rule).filter(|_| branches_of(&rule.rule).is_empty()) {
                     catchers.push((&rule.rule, place.clone(), shape, ExampleMatcher::new(&rule.rule)));
                 }
-                let bpos = block_pos(&file.file, rule);
                 let fix_pos = block_entry_pos(&file.file, rule, "fix");
                 let req_pos = block_entry_pos(&file.file, rule, "require");
-                all_rules.push((&rule.rule, &file.file.path, bpos, fix_pos, req_pos, place));
+                all_rules.push((&rule.rule, &file.file.path, fix_pos, req_pos, place));
             }
         }
 
@@ -439,7 +440,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                 let Some(own) = shape(&rule.rule) else { continue };
                 let id = rule.rule.id.as_str();
                 let here = format!("{}:{}", file.file.path, rule_line(rule));
-                for probe in probes(rule).into_iter().filter(|p| !p.bad) {
+                for probe in probes(rule, false).into_iter().filter(|p| !p.bad) {
                     let Some(text) = &probe.text else { continue };
                     let example = Example::new(text);
                     for (other, place, other_shape, matcher) in &catchers {
@@ -470,7 +471,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
 
         // 2. Concrete `fix:` commands (against `when: run`) and
         //    `when: finish` required commands (`when: finish` vs `when: run`).
-        for &(rule, diag_file, _bpos, fix_pos, req_pos, ref here) in &all_rules {
+        for &(rule, diag_file, fix_pos, req_pos, ref here) in &all_rules {
             let id = rule.id.as_str();
             if matches!(shape(rule), Some(Shape::Command | Shape::Read | Shape::Tool)) {
                 if let Some(fix_cmd) = rule.fix.as_deref().and_then(concrete_fix_command) {

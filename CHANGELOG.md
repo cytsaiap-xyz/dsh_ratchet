@@ -4,6 +4,78 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **`ratchet lint` names the same file every time** when several of the files it was given cannot be read: the first one in order. It used to be whichever was read first.
+
+## [0.8.2] - 2026-12-28
+
+Fixes for checks that could go missing without a word. **If you use OpenCode 2, upgrade**: Ratchet did not work there before this version.
+
+### Upgrading
+- **OpenCode**: run `ratchet sync` in each repository after the upgrade and start a new session. OpenCode 2 does not load the plugin file that an older version of Ratchet wrote, so no hook can bring it up to date by itself. `ratchet doctor` now says when the file is an old one. If you are on OpenCode 1, bring it to 1.3.4 or later first: an older one may fail to start with the new file.
+- **A slow test suite has to finish in the foreground to count.** If your agent's tests take longer than its command timeout, tell it to use a longer one.
+
+### Fixed
+- **OpenCode 2 is supported.** It has a new plugin interface and did not load Ratchet's plugin, so no rule was checked. One plugin file now serves OpenCode 2 and OpenCode 1 (1.3.4 or later).
+- **OpenCode, both versions**: a command is judged once, by the project's rules, from the directory it runs in, a test run counts by its real exit status, and a `before:` rule asks for tests from the first edit of a session on.
+- **Finish rules work the same however many a plan has.** The record of a test run and of a Stop has room for all of them.
+- **A slow or failing `git` no longer counts toward the circuit breaker**, and neither does a hook that runs out of time. Such a call is let through and reported as before, and the next one is checked. Only internal errors of Ratchet switch it off for a session.
+- **A test run counts only once it has finished**, also when the harness moves it to the background.
+- **A `fail_closed` rule cannot hold a turn for ever.** When Stop cannot be checked in time, or `git` gives no answer, it blocks once and lets the turn it kept going end.
+
+### Changed
+- **Crate API.** `ratchet_io::state` has `record_unanswered`, and `ratchet_core::types` has `MAX_SESSION_LINE_BYTES`.
+
+## [0.8.1] - 2026-12-26
+
+Speed in the places where Ratchet was still slow: large repositories, fresh clones and worktrees, sparse checkouts, slow drives and bad connections. In those places a hook could run out of time, and a passing test run was then not recorded. An ordinary hook call in a small repository costs what it did.
+
+0.8.0 was tagged but never published, because its release workflow stopped at a wrong version check. If you come from 0.7.0, this version brings everything in the 0.8.0 entry below as well, and its "Upgrading" part applies to you.
+
+### Performance
+Each row was measured with its own change, on one Linux machine:
+
+| | 0.8.0 | 0.8.1 |
+|---|---|---|
+| Stop, 100,000 files with 1,200 ignored folders | 2,805 ms | 81 ms |
+| Stop, 20,000 C files with 5,000 object files beside them | 2,194 ms | 26 ms |
+| test run, 200,000 files, sparse index with 1,000 checked out | 261 ms | 4 ms |
+| test run after a pull, sparse blobless clone, remote does not answer | 410 ms | 13 ms |
+| first test run in a fresh clone of 3,000 files | 151 ms | 35 ms |
+| write of 82 KB with some non-English text, 5 `pattern:` rules | 14 ms | 2 ms |
+| `check --ci`, one file added, one deleted, 23 MB of lockfile and bundle edited | 356 ms | 9 ms |
+| `lint --fix --rules`, 100 guides | 4 s or more | 0.1 s |
+
+- **Ignored files cost little in a large repository.** To find new files, Ratchet had git hold every ignored entry (`node_modules`, `dist`, `__pycache__`, object files) against the whole index.
+- **Test runs, `before:` commands and Stops in a fresh clone or worktree** are fast from the first call on Linux and macOS, also when many worktrees start at once or a formatter has rewritten every file with the same content.
+- **Hooks fetch nothing for files outside a sparse checkout.** In a clone made with `--filter`, a pull made the next hooks fetch what had changed outside the checkout. Stop still asks the remote when a line rule reads such a file, or finds a line in a new file that may have been moved.
+- **A sparse index is searched by git itself**, which does not unfold it.
+- **`diff.algorithm` in your git settings no longer slows Ratchet down.** With `histogram`, a large JSON file written anew made each Stop, test run and `check` 10 to 20 times slower. Ratchet always uses git's default algorithm, so it also sees the same added lines as CI.
+- **Rules with a `pattern:` are fast on text with accents, dashes, emoji or Japanese.** One such character had every rule read the whole text with its regex.
+- **Large untracked files that no rule covers are not read** after a test run, before a gated command and at Stop. With a `command:` rule, Stop still reads them all.
+- **A warning that was shown does not run its command again.** A failing `command:` check at `warn` or `ask` made every Stop wait for it, also when nothing had changed since. The next change or commit runs it. `enforce` checks, and every check in a plan with a `fail_closed` rule, run as before.
+- **On a slow drive (a network share, a Windows folder in WSL) hooks answer in time in a large repository.** The first hook after an edit to a guide took 0.8 s and takes under 0.2 s with a simulated delay of half a millisecond per file call. `ratchet lint` asks the disk far less often.
+- **`check --ci` and `check --staged` leave out the patch of files no rule reads** also when a change has both an added and a deleted file. A bundle with a patch over 64 MiB no longer stops the check there.
+- **`ratchet check` does not keep the lines of files no rule reads.** With 100 MB of new data files it needs about 12 MB of memory, not 200 or more.
+- **Path patterns such as `**/dist/**` are matched without allocating memory.** With dozens of rules, `check --ci` on a very large pull request needs a seventh of the instructions, and the first `setup` in a large monorepo a quarter of the time.
+- **`ratchet lint --fix --rules` tries a block without linting the whole repository** for each one.
+- **`ratchet log` and `ratchet approve` read the event log from its end**: about 1 ms, not 120, with a log of 40 MB. A Stop with thousands of findings records them in a third of the time.
+
+### Added
+- **`pre-commit` and `prek` hooks that build nothing**: `ratchet-check-installed` and `ratchet-lint-installed` run the `ratchet` on `PATH`. The two existing hooks compile one from source before their first run. The new ones fail with a message when there is no `ratchet`, or when it is older than `rev`.
+
+### Fixed
+- **`ratchet update` and `install.sh` get through a bad connection.** A download that stalls or drops goes on from where it stopped, and three tries in a row that get no further end it with an error. `install.sh` could wait for ever on a silent server, and `ratchet update` gave up after two minutes however well it went. The checksum and the build provenance are checked on the whole file, as before.
+- **The workflow `ratchet ci init` writes gives up on a stalled installer download.** `ratchet ci init --force` rewrites an existing workflow.
+- **`lint` no longer takes an embedded image (`data:`) for a missing file.** It reported a false `W105`, and with an image of 30 KB it asked git more than a thousand times.
+- **The copy of git's index that Ratchet keeps can no longer differ from what `git diff` says** when a file is edited in the second the copy is made in, with `core.trustctime=false` or `core.checkStat=minimal`, or after settings or `.gitattributes` changed. Copies from worktrees that are gone are removed after 14 days.
+- **Events that hooks record while the event log is pruned are kept.**
+
+### Changed
+- **The message that holds a finish names every place of a rule once.** Hits of one rule share an entry, with `also at path:line, path:line` after its text, and an entry names its place even when the rule's `say:` does not. With 40 hits it named 5 places and now names 38. A script that expects one numbered entry for each hit sees one for each rule.
+- **In a sparse checkout of a clone made with `--filter`**, a file that was moved and edited may count as one deleted and one added file after a pull that adds or deletes files outside the checkout. A finish rule may then ask for one more test run, and a rule about deleted files may speak up.
+- **Crate API.** `ratchet_io::git::session_changes_with` takes one more argument, and `ChangeSet` has `untold_moves` and `lines_left_out`.
+
 ## [0.8.0] - 2026-12-26
 
 A large round of fixes, and speed where Ratchet was slow. About 100 bugs are fixed, most of them found by reading the whole code base for them. Some commands and edits that a rule should have stopped went through before and are stopped now. In a long session a blocked command takes a third to a fifth of the time, and `lint`, `init`, `audit` and `check --ci` in a large repository about half or less.

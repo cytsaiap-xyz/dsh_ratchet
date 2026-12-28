@@ -6,6 +6,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use memchr::{memchr2_iter, memchr_iter, memmem};
+
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::pattern::{self, Pattern};
 use crate::render;
@@ -13,10 +15,6 @@ use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
     READ_TOOLS, SEARCH_TOOLS, WRITE_TOOLS,
 };
-
-/// A tool gets one handler per pattern up to this many, then a single
-/// handler with no `if`.
-const MAX_HANDLERS_PER_TOOL: usize = 40;
 
 /// Programs that run another command line. The harness `if` filter matches
 /// only the first word of a Bash call, so `sh -c 'npm i'` or `env X=1 npm i`
@@ -849,9 +847,10 @@ const MAX_PREFILTER_DEPTH: usize = 32;
 const MIN_PREFILTER_LITERAL_LEN: usize = 2;
 
 /// Extracts a 100% sound (zero false negatives) set of lowercase ASCII literal
-/// substrings from `pattern` such that any pure-ASCII string matched by
-/// `pattern` MUST contain at least one returned literal (ASCII
-/// case-insensitively).
+/// substrings from `pattern` such that any string matched by `pattern` MUST
+/// contain at least one returned literal (ASCII case-insensitively) or one of
+/// the two characters that `folds_to_ascii` looks for. `no_literal_in` asks
+/// both.
 ///
 /// Returns `None` whenever any top-level alternation branch has no guaranteed
 /// ASCII literal of length >= 2 (e.g. `.*`, `[a-z]+`, `\d+`, `a?`, `(foo)?`),
@@ -922,11 +921,13 @@ impl<'a> PrefilterParser<'a> {
         let mut kept: Vec<String> = Vec::with_capacity(all_lits.len());
         for lit in all_lits {
             if !kept.iter().any(|shorter| lit.contains(shorter.as_str())) {
+                // Here and not after the loop: a list of thousands of words
+                // would be compared word by word to be dropped at the end.
+                if kept.len() == MAX_PREFILTER_LITERALS {
+                    return Ok(None);
+                }
                 kept.push(lit);
             }
-        }
-        if kept.len() > MAX_PREFILTER_LITERALS {
-            return Ok(None);
         }
         Ok(Some(kept))
     }
@@ -1278,6 +1279,19 @@ fn candidate_score(lits: &[String]) -> (bool, std::cmp::Reverse<usize>, usize, u
     (min_len >= 4, std::cmp::Reverse(lits.len()), min_len, total_len)
 }
 
+/// How common a byte is in prose and code, roughly: 0 for one that is rare.
+const COMMONNESS: [u8; 256] = {
+    let most_common_first = b" etaoinsrlcdupmfhg.(\"'/-_=byv,w:k)xj;01{}qz";
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < most_common_first.len() {
+        table[most_common_first[i] as usize] = (most_common_first.len() - i) as u8;
+        i += 1;
+    }
+    table
+};
+
+/// True when `haystack` has `needle_lower` in it, in any ASCII case.
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -1287,40 +1301,36 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    let first = n[0];
-    let end = h.len() - n.len();
-    let mut i = 0;
-    while i <= end {
-        if h[i].to_ascii_lowercase() == first
-            && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
-        {
-            return true;
-        }
-        i += 1;
+    // Go from one place of the needle's rarest byte to the next, and compare
+    // the whole needle there. Which byte it is changes the speed only.
+    let at = (0..n.len()).min_by_key(|&i| COMMONNESS[n[i] as usize]).unwrap_or(0);
+    let area = &h[at..=h.len() - n.len() + at];
+    let is_here = |i: usize| h[i..i + n.len()].eq_ignore_ascii_case(n);
+    let (lower, upper) = (n[at], n[at].to_ascii_uppercase());
+    if lower == upper {
+        memchr_iter(lower, area).any(is_here)
+    } else {
+        memchr2_iter(lower, upper, area).any(is_here)
     }
-    false
+}
+
+/// True when `text` holds one of the two characters outside ASCII that a
+/// letter of a pattern matches under `(?i)`: U+017F for `s`, U+212A for `k`.
+fn folds_to_ascii(text: &str) -> bool {
+    !text.is_ascii() && ["\u{17F}", "\u{212A}"].iter().any(|c| memmem::find(text.as_bytes(), c.as_bytes()).is_some())
+}
+
+/// True when the pattern that `lits` were extracted from cannot match in
+/// `text`, whatever the characters around: it is not worth a regex.
+pub(crate) fn no_literal_in(lits: &[String], text: &str) -> bool {
+    !lits.iter().any(|lit| contains_ascii_case_insensitive(text, lit)) && !folds_to_ascii(text)
 }
 
 /// Returns `true` if `cmd` could possibly match a pattern with the given
-/// lowercase ASCII `prefilter` literals. Falls back to `true` on any non-ASCII
-/// text so Unicode case-folding (e.g. Kelvin sign / long-s under `(?i)`) can
-/// never cause a false negative.
+/// `prefilter` literals, with or without its leading assignments.
 fn prefilter_matches(prefilter: &[String], cmd: &SimpleCommand) -> bool {
-    if !cmd.text.is_ascii() {
-        return true;
-    }
-    if prefilter.iter().any(|lit| contains_ascii_case_insensitive(&cmd.text, lit)) {
-        return true;
-    }
-    if !cmd.env.is_empty() {
-        let mut full = env_prefix(cmd);
-        full.push_str(&cmd.text);
-        if !full.is_ascii() {
-            return true;
-        }
-        return prefilter.iter().any(|lit| contains_ascii_case_insensitive(&full, lit));
-    }
-    false
+    !no_literal_in(prefilter, &cmd.text)
+        || (!cmd.env.is_empty() && !no_literal_in(prefilter, &format!("{}{}", env_prefix(cmd), cmd.text)))
 }
 
 fn command_matches(
@@ -1383,10 +1393,7 @@ impl<'a> CommandMatcher<'a> {
     /// Regex compilation is deferred until `program`, `subcommand`, `flags`,
     /// and literal `prefilter` checks pass in `matches()`.
     fn new(m: &'a ActionMatch) -> Option<CommandMatcher<'a>> {
-        if m.is_path_write() || m.is_path_read() || m.is_tool_match() {
-            return None;
-        }
-        if m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none() {
+        if !CommandMatcher::is_command(m) {
             return None;
         }
         let prefilter = m.pattern.as_deref().and_then(extract_required_literals);
@@ -1395,13 +1402,13 @@ impl<'a> CommandMatcher<'a> {
 
     /// Validates that `m` is a non-empty command rule and its regex (if any) compiles.
     fn validate(m: &ActionMatch) -> bool {
-        if m.is_path_write() || m.is_path_read() || m.is_tool_match() {
-            return false;
-        }
-        if m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none() {
-            return false;
-        }
-        m.pattern.as_deref().is_none_or(pattern::usable)
+        CommandMatcher::is_command(m) && m.pattern.as_deref().is_none_or(pattern::usable)
+    }
+
+    /// False for path-write, path-read, tool rules and rules with an empty `match`.
+    fn is_command(m: &ActionMatch) -> bool {
+        !(m.is_path_write() || m.is_path_read() || m.is_tool_match())
+            && !(m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none())
     }
 
     fn matches(&self, cmd: &SimpleCommand) -> bool {
@@ -1427,63 +1434,53 @@ fn glob(pattern: &str) -> Option<FastGlob> {
     FastGlob::new(pattern).ok()
 }
 
-fn normalize_path(path: &str) -> &str {
-    strip_dot_slash(path)
+/// Compiles every glob; `None` when any glob is invalid.
+fn glob_set(patterns: &[String]) -> Option<GlobSet> {
+    let globs = patterns.iter().map(|raw| glob(raw)).collect::<Option<Vec<FastGlob>>>()?;
+    Some(GlobSet::from_globs(globs))
 }
 
-/// Compiled glob collection backed by zero-dep [`FastGlob`] matchers.
-struct GlobList {
-    set: GlobSet,
+/// A path-write or path-read rule with its globs compiled once into fast
+/// checks + `GlobSet`.
+struct PathMatcher {
+    globs: GlobSet,
+    scope: GlobSet,
+    exclude: GlobSet,
 }
 
-impl GlobList {
-    /// Compiles every glob; `None` when any glob is invalid.
-    fn new(patterns: &[String]) -> Option<GlobList> {
-        let mut globs = Vec::with_capacity(patterns.len());
-        for raw in patterns {
-            let p = raw.strip_prefix("./").unwrap_or(raw);
-            globs.push(FastGlob::new(p).ok()?);
-        }
-        Some(GlobList { set: GlobSet::from_globs(globs) })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-
-    fn is_match(&self, path: &str) -> bool {
-        self.set.is_match(path)
-    }
-}
-
-/// A path-write rule with its globs compiled once into fast checks + `GlobSet`.
-struct WriteMatcher {
-    write: GlobList,
-    scope: GlobList,
-    exclude: GlobList,
-}
-
-impl WriteMatcher {
+impl PathMatcher {
     /// `None` for non-write rules and rules with a glob that does not compile.
-    fn new(rule: &Rule, spec: &ActionSpec) -> Option<WriteMatcher> {
+    fn write(rule: &Rule, spec: &ActionSpec) -> Option<PathMatcher> {
         if !spec.matcher.is_path_write() {
             return None;
         }
-        Some(WriteMatcher {
-            write: GlobList::new(&spec.matcher.write)?,
-            scope: GlobList::new(&rule.scope.paths)?,
-            exclude: GlobList::new(&rule.scope.exclude)?,
+        PathMatcher::new(&spec.matcher.write, rule)
+    }
+
+    /// `None` for non-read rules and rules with a glob that does not compile.
+    fn read(rule: &Rule, spec: &ActionSpec) -> Option<PathMatcher> {
+        if !spec.matcher.is_path_read() {
+            return None;
+        }
+        PathMatcher::new(&spec.matcher.read, rule)
+    }
+
+    fn new(globs: &[String], rule: &Rule) -> Option<PathMatcher> {
+        Some(PathMatcher {
+            globs: glob_set(globs)?,
+            scope: glob_set(&rule.scope.paths)?,
+            exclude: glob_set(&rule.scope.exclude)?,
         })
     }
 
     fn matches(&self, path: &str) -> bool {
-        let path = normalize_path(path);
-        self.write.is_match(path)
+        let path = strip_dot_slash(path);
+        self.globs.is_match(path)
             && (self.scope.is_empty() || self.scope.is_match(path))
             && !self.exclude.is_match(path)
     }
 
-    /// True when the rule is about files beneath the directory `dir`, as
+    /// True when the write rule is about files beneath the directory `dir`, as
     /// far as its globs say so: `rm -r db` reaches `db/migrations/**` by
     /// the glob's leading names, and `rm -r apps/web/migrations` reaches
     /// `**/migrations/**` because the glob takes any file directly in
@@ -1492,7 +1489,7 @@ impl WriteMatcher {
     /// whether one of its files lies beneath `dir` is not known without
     /// listing `dir`, and it does not count here.
     fn reaches(&self, rule: &Rule, spec: &ActionSpec, dir: &str) -> bool {
-        let dir: Vec<&str> = normalize_path(dir).split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+        let dir: Vec<&str> = strip_dot_slash(dir).split('/').filter(|c| !c.is_empty() && *c != ".").collect();
         let by_name = spec.matcher.write.iter().any(|glob| glob_lies_beneath(glob, &dir))
             && (rule.scope.paths.is_empty() || rule.scope.paths.iter().any(|glob| !glob_lies_apart(glob, &dir)));
         by_name || self.matches(&format!("{}/{ANY_FILE_NAME}", dir.join("/")))
@@ -1525,38 +1522,10 @@ fn glob_lies_apart(glob: &str, dir: &[&str]) -> bool {
     plain.iter().zip(dir).any(|(a, b)| a != b)
 }
 
-/// A path-read rule with its globs compiled once into fast checks + `GlobSet`.
-struct ReadMatcher {
-    read: GlobList,
-    scope: GlobList,
-    exclude: GlobList,
-}
-
-impl ReadMatcher {
-    /// `None` for non-read rules and rules with a glob that does not compile.
-    fn new(rule: &Rule, spec: &ActionSpec) -> Option<ReadMatcher> {
-        if !spec.matcher.is_path_read() {
-            return None;
-        }
-        Some(ReadMatcher {
-            read: GlobList::new(&spec.matcher.read)?,
-            scope: GlobList::new(&rule.scope.paths)?,
-            exclude: GlobList::new(&rule.scope.exclude)?,
-        })
-    }
-
-    fn matches(&self, path: &str) -> bool {
-        let path = normalize_path(path);
-        self.read.is_match(path)
-            && (self.scope.is_empty() || self.scope.is_match(path))
-            && !self.exclude.is_match(path)
-    }
-}
-
 /// An MCP/tool rule matching `tool` globs and an optional `pattern` regex
 /// against the raw JSON arguments.
 struct ToolMatcher<'a> {
-    tool: GlobList,
+    tool: GlobSet,
     raw_pattern: Option<&'a str>,
     prefilter: Option<Vec<String>>,
     pattern: Pattern,
@@ -1567,7 +1536,7 @@ impl<'a> ToolMatcher<'a> {
         if !m.is_tool_match() {
             return None;
         }
-        let tool = GlobList::new(&m.tool)?;
+        let tool = glob_set(&m.tool)?;
         let prefilter = m.pattern.as_deref().and_then(extract_required_literals);
         Some(ToolMatcher {
             tool,
@@ -1578,10 +1547,7 @@ impl<'a> ToolMatcher<'a> {
     }
 
     fn validate(m: &ActionMatch) -> bool {
-        if !m.is_tool_match() {
-            return false;
-        }
-        GlobList::new(&m.tool).is_some() && m.pattern.as_deref().is_none_or(pattern::usable)
+        m.is_tool_match() && glob_set(&m.tool).is_some() && m.pattern.as_deref().is_none_or(pattern::usable)
     }
 
     fn matches(&self, tool_name: &str, raw_args_json: &str) -> bool {
@@ -1592,9 +1558,7 @@ impl<'a> ToolMatcher<'a> {
             return true;
         };
         if let Some(lits) = self.prefilter.as_deref() {
-            if raw_args_json.is_ascii()
-                && !lits.iter().any(|lit| contains_ascii_case_insensitive(raw_args_json, lit))
-            {
+            if no_literal_in(lits, raw_args_json) {
                 return false;
             }
         }
@@ -1612,7 +1576,7 @@ struct CompiledCommandRule {
 struct CompiledWriteRule {
     rule: Rule,
     spec: ActionSpec,
-    matcher: WriteMatcher,
+    matcher: PathMatcher,
 }
 
 /// Precompiled action rules (`when: run` and `when: write`) ready for
@@ -1634,7 +1598,7 @@ impl CompiledActionSet {
             let Some(spec) = rule.action() else { continue };
             if spec.matcher.is_path_write() {
                 if spec.matcher.content_pattern.is_none() {
-                    if let Some(matcher) = WriteMatcher::new(rule, spec) {
+                    if let Some(matcher) = PathMatcher::write(rule, spec) {
                         writes.push(CompiledWriteRule { rule: rule.clone(), spec: spec.clone(), matcher });
                     }
                 }
@@ -1682,12 +1646,12 @@ impl CompiledActionSet {
         if !WRITE_TOOLS.contains(&tool) || self.writes.is_empty() {
             return findings;
         }
-        let path = normalize_path(path);
+        let path = strip_dot_slash(path);
         for entry in &self.writes {
             if !entry.matcher.matches(path) {
                 continue;
             }
-            findings.push(write_finding(&entry.rule, &entry.spec, tool, path));
+            findings.push(path_finding(&entry.rule, &entry.spec, tool, path, None, format!("{tool} {path}")));
         }
         crate::types::sort_findings(&mut findings);
         findings
@@ -1732,12 +1696,12 @@ impl<'a> CommandRuleMatcher<'a> {
 }
 
 /// `rule_matches_write` for many paths: the globs are compiled once.
-pub struct WriteRuleMatcher(WriteMatcher);
+pub struct WriteRuleMatcher(PathMatcher);
 
 impl WriteRuleMatcher {
     /// `None` for a rule that matches no path.
     pub fn new(rule: &Rule) -> Option<WriteRuleMatcher> {
-        WriteMatcher::new(rule, rule.action()?).map(WriteRuleMatcher)
+        PathMatcher::write(rule, rule.action()?).map(WriteRuleMatcher)
     }
 
     /// True when the rule matches the repo-relative `path`.
@@ -1754,7 +1718,7 @@ impl WriteRuleMatcher {
 /// that does not compile matches nothing.
 pub fn rule_matches_write(rule: &Rule, path: &str) -> bool {
     let Some(spec) = rule.action() else { return false };
-    let Some(matcher) = WriteMatcher::new(rule, spec) else { return false };
+    let Some(matcher) = PathMatcher::write(rule, spec) else { return false };
     matcher.matches(path)
 }
 
@@ -1763,16 +1727,12 @@ pub fn rule_matches_write(rule: &Rule, path: &str) -> bool {
 pub fn rule_matches_write_content(rule: &Rule, path: &str, content: &str) -> bool {
     let Some(spec) = rule.action() else { return false };
     let Some(raw_pat) = spec.matcher.content_pattern.as_deref() else { return false };
-    let Some(matcher) = WriteMatcher::new(rule, spec) else { return false };
+    let Some(matcher) = PathMatcher::write(rule, spec) else { return false };
     if !matcher.matches(path) {
         return false;
     }
-    if content.is_ascii() {
-        if let Some(lits) = extract_required_literals(raw_pat) {
-            if !lits.iter().any(|lit| contains_ascii_case_insensitive(content, lit)) {
-                return false;
-            }
-        }
+    if extract_required_literals(raw_pat).is_some_and(|lits| no_literal_in(&lits, content)) {
+        return false;
     }
     Pattern::new().is_match(raw_pat, content)
 }
@@ -1780,7 +1740,7 @@ pub fn rule_matches_write_content(rule: &Rule, path: &str, content: &str) -> boo
 /// True when the action PATH-READ rule matches the repo-relative `path`.
 pub fn rule_matches_read(rule: &Rule, path: &str) -> bool {
     let Some(spec) = rule.action() else { return false };
-    let Some(matcher) = ReadMatcher::new(rule, spec) else { return false };
+    let Some(matcher) = PathMatcher::read(rule, spec) else { return false };
     matcher.matches(path)
 }
 
@@ -1836,28 +1796,26 @@ fn command_finding(rule: &Rule, spec: &ActionSpec, cmd: &SimpleCommand) -> Findi
     f
 }
 
-fn write_finding(rule: &Rule, spec: &ActionSpec, tool: &str, path: &str) -> Finding {
-    let observed = format!("{tool} {path}");
+/// The finding of a path rule: `program` read or wrote `path`, at `line` when known.
+fn path_finding(
+    rule: &Rule,
+    spec: &ActionSpec,
+    program: &str,
+    path: &str,
+    line: Option<u32>,
+    observed: String,
+) -> Finding {
     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
     vars.insert("file", path.to_owned());
-    vars.insert("program", tool.to_owned());
+    if let Some(n) = line {
+        vars.insert("line", n.to_string());
+    }
+    vars.insert("program", program.to_owned());
     vars.insert("args", path.to_owned());
     vars.insert("command", observed.clone());
-    let mut f = finding(rule, spec, &vars, Some(tool), None);
+    let mut f = finding(rule, spec, &vars, Some(program), None);
     f.path = Some(path.to_owned());
-    f.observed = Some(observed);
-    f
-}
-
-fn read_finding(rule: &Rule, spec: &ActionSpec, tool: &str, path: &str) -> Finding {
-    let observed = format!("{tool} {path}");
-    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-    vars.insert("file", path.to_owned());
-    vars.insert("program", tool.to_owned());
-    vars.insert("args", path.to_owned());
-    vars.insert("command", observed.clone());
-    let mut f = finding(rule, spec, &vars, Some(tool), None);
-    f.path = Some(path.to_owned());
+    f.line = line;
     f.observed = Some(observed);
     f
 }
@@ -2490,14 +2448,14 @@ pub fn evaluate_command_writes(
     if commands.is_empty() || !commands.iter().any(|c| !c.write_targets.is_empty()) {
         return findings;
     }
-    let write_rules: Vec<(&Rule, &ActionSpec, WriteMatcher)> = plan
+    let write_rules: Vec<(&Rule, &ActionSpec, PathMatcher)> = plan
         .rules_of(Kind::Action)
         .filter_map(|rule| {
             let spec = rule.action()?;
             if !spec.matcher.is_path_write() || spec.matcher.content_pattern.is_some() {
                 return None;
             }
-            let matcher = WriteMatcher::new(rule, spec)?;
+            let matcher = PathMatcher::write(rule, spec)?;
             Some((rule, spec, matcher))
         })
         .collect();
@@ -2519,7 +2477,7 @@ pub fn evaluate_command_writes(
             placed.clear();
             cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
             for rel_owned in &placed {
-                let rel = crate::action::normalize_path(rel_owned);
+                let rel = strip_dot_slash(rel_owned);
                 let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };
                 for (i, (rule, spec, matcher)) in write_rules.iter().enumerate() {
                     if hits[i] >= MAX_WRITE_FINDINGS || seen_rules.contains(&i) {
@@ -2531,14 +2489,7 @@ pub fn evaluate_command_writes(
                     seen_rules.push(i);
                     hits[i] += 1;
                     let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
-                    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-                    vars.insert("file", rel.to_owned());
-                    vars.insert("program", prog.to_owned());
-                    vars.insert("args", rel.to_owned());
-                    vars.insert("command", observed.clone());
-                    let mut f = finding(rule, spec, &vars, Some(prog), None);
-                    f.path = Some(rel.to_owned());
-                    f.observed = Some(observed);
+                    let mut f = path_finding(rule, spec, prog, rel, None, observed);
                     f.hidden_write = !cmd.text.is_empty() && !shows_target(cmd, raw_target);
                     findings.push(f);
                 }
@@ -2600,17 +2551,17 @@ pub fn evaluate_write(plan: &Plan, tool: &str, path: &str) -> Vec<Finding> {
     if !WRITE_TOOLS.contains(&tool) {
         return findings;
     }
-    let path = normalize_path(path);
+    let path = strip_dot_slash(path);
     for rule in plan.rules_of(Kind::Action) {
         let Some(spec) = rule.action() else { continue };
         if spec.matcher.content_pattern.is_some() {
             continue;
         }
-        let Some(matcher) = WriteMatcher::new(rule, spec) else { continue };
+        let Some(matcher) = PathMatcher::write(rule, spec) else { continue };
         if !matcher.matches(path) {
             continue;
         }
-        findings.push(write_finding(rule, spec, tool, path));
+        findings.push(path_finding(rule, spec, tool, path, None, format!("{tool} {path}")));
     }
     crate::types::sort_findings(&mut findings);
     findings
@@ -2623,36 +2574,21 @@ pub fn evaluate_write_content(plan: &Plan, tool: &str, rel_path: &str, content: 
     if !WRITE_TOOLS.contains(&tool) || content.is_empty() {
         return findings;
     }
-    let rel_path = normalize_path(rel_path);
+    let rel_path = strip_dot_slash(rel_path);
     for rule in plan.rules_of(Kind::Action) {
         let Some(spec) = rule.action() else { continue };
         let Some(raw_pat) = spec.matcher.content_pattern.as_deref() else { continue };
-        let Some(matcher) = WriteMatcher::new(rule, spec) else { continue };
+        let Some(matcher) = PathMatcher::write(rule, spec) else { continue };
         if !matcher.matches(rel_path) {
             continue;
         }
-        if content.is_ascii() {
-            if let Some(lits) = extract_required_literals(raw_pat) {
-                if !lits.iter().any(|lit| contains_ascii_case_insensitive(content, lit)) {
-                    continue;
-                }
-            }
+        if extract_required_literals(raw_pat).is_some_and(|lits| no_literal_in(&lits, content)) {
+            continue;
         }
         let Some(found) = Pattern::new().find(raw_pat, content) else { continue };
         let line_num = u32::try_from(content[..found.start].bytes().filter(|&b| b == b'\n').count() + 1)
             .unwrap_or(u32::MAX);
-        let observed = format!("{tool} {rel_path}");
-        let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-        vars.insert("file", rel_path.to_owned());
-        vars.insert("line", line_num.to_string());
-        vars.insert("program", tool.to_owned());
-        vars.insert("args", rel_path.to_owned());
-        vars.insert("command", observed.clone());
-        let mut f = finding(rule, spec, &vars, Some(tool), None);
-        f.path = Some(rel_path.to_owned());
-        f.line = Some(line_num);
-        f.observed = Some(observed);
-        findings.push(f);
+        findings.push(path_finding(rule, spec, tool, rel_path, Some(line_num), format!("{tool} {rel_path}")));
     }
     crate::types::sort_findings(&mut findings);
     findings
@@ -3063,9 +2999,10 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
 /// `normalize_path` turns each raw shell argument into its repo-relative
 /// paths: as typed and as resolved through symlinks
 /// (`paths::repo_relative_targets`), empty if outside the repo. The path is
-/// read from the directory the command line starts in: an earlier `cd` on
-/// the line is not followed, and the shell's own expansions (`*`, `{a,b}`)
-/// are judged as the text they are. A rule reports one finding per argument.
+/// read from each directory the command may run in, after an earlier `cd` on
+/// the line (`SimpleCommand::each_place`); the shell's own expansions (`*`,
+/// `{a,b}`) are judged as the text they are. A rule reports one finding per
+/// argument.
 /// Call only when the plan has a read rule.
 pub fn evaluate_command_reads(
     plan: &Plan,
@@ -3073,11 +3010,11 @@ pub fn evaluate_command_reads(
     normalize_path: impl Fn(&str) -> Vec<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let read_rules: Vec<(&Rule, &ActionSpec, ReadMatcher)> = plan
+    let read_rules: Vec<(&Rule, &ActionSpec, PathMatcher)> = plan
         .rules_of(Kind::Action)
         .filter_map(|rule| {
             let spec = rule.action()?;
-            let matcher = ReadMatcher::new(rule, spec)?;
+            let matcher = PathMatcher::read(rule, spec)?;
             Some((rule, spec, matcher))
         })
         .collect();
@@ -3092,7 +3029,7 @@ pub fn evaluate_command_reads(
             let mut placed: Vec<String> = Vec::new();
             cmd.each_place(&raw, |p| placed.extend(normalize_path(p)));
             for rel_owned in placed {
-                let rel = crate::action::normalize_path(&rel_owned);
+                let rel = strip_dot_slash(&rel_owned);
                 for (rule, spec, matcher) in &read_rules {
                     if seen_rules.contains(&rule.id.as_str()) || !matcher.matches(rel) {
                         continue;
@@ -3100,15 +3037,7 @@ pub fn evaluate_command_reads(
                     seen_rules.push(rule.id.as_str());
                     let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };
                     let observed = if cmd.text.is_empty() { format!("< {rel}") } else { cmd.text.clone() };
-                    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-                    vars.insert("file", rel.to_owned());
-                    vars.insert("program", prog.to_owned());
-                    vars.insert("args", rel.to_owned());
-                    vars.insert("command", observed.clone());
-                    let mut f = finding(rule, spec, &vars, Some(prog), None);
-                    f.path = Some(rel.to_owned());
-                    f.observed = Some(observed);
-                    findings.push(f);
+                    findings.push(path_finding(rule, spec, prog, rel, None, observed));
                 }
             }
         }
@@ -3125,14 +3054,14 @@ pub fn evaluate_read(plan: &Plan, tool: &str, rel_path: &str) -> Vec<Finding> {
     if !READ_TOOLS.contains(&tool) && !SEARCH_TOOLS.contains(&tool) {
         return findings;
     }
-    let rel_path = normalize_path(rel_path);
+    let rel_path = strip_dot_slash(rel_path);
     for rule in plan.rules_of(Kind::Action) {
         let Some(spec) = rule.action() else { continue };
-        let Some(matcher) = ReadMatcher::new(rule, spec) else { continue };
+        let Some(matcher) = PathMatcher::read(rule, spec) else { continue };
         if !matcher.matches(rel_path) {
             continue;
         }
-        findings.push(read_finding(rule, spec, tool, rel_path));
+        findings.push(path_finding(rule, spec, tool, rel_path, None, format!("{tool} {rel_path}")));
     }
     crate::types::sort_findings(&mut findings);
     findings
@@ -3164,7 +3093,7 @@ pub fn first_read_glob<'a>(rule: &'a Rule, path: &str) -> Option<&'a str> {
     if !rule_matches_read(rule, path) {
         return None;
     }
-    let path = normalize_path(path);
+    let path = strip_dot_slash(path);
     let spec = rule.action()?;
     spec.matcher.read.iter().find(|g| glob(g).is_some_and(|m| m.is_match(path))).map(String::as_str)
 }
@@ -3176,7 +3105,7 @@ pub fn first_write_glob<'a>(rule: &'a Rule, path: &str) -> Option<&'a str> {
     if !rule_matches_write(rule, path) {
         return None;
     }
-    let path = normalize_path(path);
+    let path = strip_dot_slash(path);
     let spec = rule.action()?;
     spec.matcher.write.iter().find(|g| glob(g).is_some_and(|m| m.is_match(path))).map(String::as_str)
 }
@@ -3254,14 +3183,11 @@ pub fn decide_command_action(
 /// `demote`, `uninstall` or `git-hook uninstall` itself. Without it a plan
 /// with only finish or commit rules had no `Bash` pre-hook, and the agent
 /// could mute the rule that was holding it.
-///
-/// When a tool has a handler with no `if`, its filtered handlers are dropped
-/// (the unfiltered one already sees every call), so a tool never has both.
 pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
-    // Some(tool) or None (wildcard tool matcher) -> (pattern or None for "every call") -> every rule is shadow
-    let mut by_tool: BTreeMap<Option<&'static str>, BTreeMap<Option<String>, bool>> = BTreeMap::new();
-    let mut add = |tool: Option<&'static str>, filter: Option<String>, shadow: bool| {
-        let all_shadow = by_tool.entry(tool).or_default().entry(filter).or_insert(true);
+    // Some(tool) or None (wildcard tool matcher) -> every rule is shadow
+    let mut by_tool: BTreeMap<Option<&'static str>, bool> = BTreeMap::new();
+    let mut add = |tool: Option<&'static str>, shadow: bool| {
+        let all_shadow = by_tool.entry(tool).or_insert(true);
         *all_shadow &= shadow;
     };
     let mut gated = false;
@@ -3270,7 +3196,7 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
         let shadow = rule.level == Level::Shadow;
         let m = &spec.matcher;
         if m.is_path_write() {
-            if WriteMatcher::new(rule, spec).is_none() {
+            if PathMatcher::write(rule, spec).is_none() {
                 continue;
             }
             if let Some(pat) = &m.content_pattern {
@@ -3281,29 +3207,29 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             // Never filtered by glob: the filter sees the typed path, not
             // the file it resolves to.
             for tool in WRITE_TOOLS {
-                add(Some(tool), None, shadow);
+                add(Some(tool), shadow);
             }
         } else if m.is_path_read() {
-            if ReadMatcher::new(rule, spec).is_none() {
+            if PathMatcher::read(rule, spec).is_none() {
                 continue;
             }
             // Unfiltered for the same reason: a read through a symlink
             // names the link, not the protected file. A search names the
             // file it reads in its `path`.
-            add(Some("Read"), None, shadow);
+            add(Some("Read"), shadow);
             for tool in SEARCH_TOOLS {
-                add(Some(tool), None, shadow);
+                add(Some(tool), shadow);
             }
             // `cat .env` is a read too: the shell hook has to run at every
             // level, so that a shadow rule records it.
-            add(Some("Bash"), None, shadow);
+            add(Some("Bash"), shadow);
         } else if m.is_tool_match() {
             if !ToolMatcher::validate(m) {
                 continue;
             }
-            add(None, None, shadow);
+            add(None, shadow);
         } else if CommandMatcher::validate(m) {
-            add(Some("Bash"), None, shadow);
+            add(Some("Bash"), shadow);
         } else {
             continue;
         }
@@ -3312,36 +3238,28 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
     // A finish rule that also stops a command (`before: git commit`).
     for rule in plan.rules_of(Kind::Freshness) {
         if rule.freshness().is_some_and(|spec| !spec.before.is_empty()) {
-            add(Some("Bash"), None, rule.level == Level::Shadow);
+            add(Some("Bash"), rule.level == Level::Shadow);
         }
     }
     // The human-only guard (`self_tamper_command` in the hook) needs a sync
     // Bash pre-hook whenever anything can block or prompt, whatever its kind.
     gated |= [Kind::Artifact, Kind::Freshness].iter().any(|k| plan.max_level(*k).is_some_and(|l| l >= Level::Ask));
     if gated {
-        add(Some("Bash"), None, false);
+        add(Some("Bash"), false);
     }
     if plan.effective_opaque_policy() != crate::types::OpaquePolicy::Allow {
-        add(Some("Bash"), None, false);
+        add(Some("Bash"), false);
     }
-    let mut handlers = Vec::new();
-    for (tool, patterns) in by_tool {
-        let spec = |if_filter: Option<String>, is_async: bool| HandlerSpec {
+    by_tool
+        .into_iter()
+        .map(|(tool, is_async)| HandlerSpec {
             event: HookEventName::PreToolUse,
             matcher: tool.map(str::to_owned),
-            if_filter,
+            if_filter: None,
             is_async,
             timeout_secs: 1,
-        };
-        if patterns.contains_key(&None) || patterns.len() > MAX_HANDLERS_PER_TOOL {
-            handlers.push(spec(None, patterns.values().all(|s| *s)));
-        } else {
-            handlers.extend(patterns.into_iter().map(|(filter, all_shadow)| spec(filter, all_shadow)));
-        }
-    }
-    handlers.sort_unstable();
-    handlers.dedup();
-    handlers
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3349,7 +3267,7 @@ mod tests {
     use super::*;
     use crate::types::{Fixtures, Provenance, RuleSpec, Scope};
 
-    fn cmd(program: &str, args: &[&str]) -> SimpleCommand {
+    pub(super) fn cmd(program: &str, args: &[&str]) -> SimpleCommand {
         let mut text = program.to_owned();
         for a in args {
             text.push(' ');
@@ -3364,7 +3282,7 @@ mod tests {
         }
     }
 
-    fn rule(id: &str, level: Level, m: ActionMatch) -> Rule {
+    pub(super) fn rule(id: &str, level: Level, m: ActionMatch) -> Rule {
         Rule {
             id: id.to_owned(),
             kind: Kind::Action,
@@ -3383,7 +3301,7 @@ mod tests {
         }
     }
 
-    fn strs(v: &[&str]) -> Vec<String> {
+    pub(super) fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
 
@@ -3950,8 +3868,8 @@ mod tests {
             assert_eq!(guard, matches!(level, Level::Ask | Level::Enforce), "{level:?}");
         }
 
-        // More than MAX_HANDLERS_PER_TOOL `**/` write globs: still one unfiltered handler per tool (+ Bash guard).
-        let globs: Vec<String> = (0..=MAX_HANDLERS_PER_TOOL).map(|i| format!("**/file{i}.txt")).collect();
+        // Many `**/` write globs: still one unfiltered handler per tool (+ Bash guard).
+        let globs: Vec<String> = (0..=40).map(|i| format!("**/file{i}.txt")).collect();
         let hs = pre_tool_use_handlers(&plan(vec![rule("many-writes", Level::Enforce, ActionMatch { write: globs, ..ActionMatch::default() })]));
         assert_eq!(hs.len(), WRITE_TOOLS.len() + 1);
         assert!(hs.iter().all(|h| h.if_filter.is_none() && !h.is_async));
@@ -4013,14 +3931,111 @@ mod tests {
         // Program + subcommand match, but literal prefilter misses -> regex stays uncompiled!
         assert!(!matcher.matches(&cmd("git", &["commit", "-m", "fix"])));
         assert!(!matcher.pattern.compiled());
+        // Text outside ASCII is no reason to compile it.
+        let mut with_env = cmd("git", &["commit", "-m", "fix – 設定 é"]);
+        with_env.env = vec![("NAME".into(), "Zoë".into())];
+        assert!(!matcher.matches(&with_env));
+        assert!(!matcher.pattern.compiled());
         // Prefilters pass -> regex compiles once and matches.
         assert!(matcher.matches(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])));
         assert!(matcher.pattern.compiled());
     }
 
     #[test]
+    fn a_tool_rule_reads_arguments_outside_ascii_for_the_literal_first() {
+        let m = ActionMatch { tool: strs(&["mcp__db__*"]), pattern: Some(r"(?i)\bdrop table\b".into()), ..ActionMatch::default() };
+        let matcher = ToolMatcher::new(&m).unwrap();
+        assert!(!matcher.matches("mcp__db__query", r#"{"sql":"select 'é – 設定'"}"#));
+        assert!(!matcher.pattern.compiled());
+        assert!(matcher.matches("mcp__db__query", r#"{"sql":"DROP TABLE café"}"#));
+    }
+
+    /// `folds_to_ascii` knows every character outside ASCII that a pattern of
+    /// ASCII letters matches.
+    #[test]
+    fn two_characters_outside_ascii_fold_to_an_ascii_one() {
+        let printable = regex::Regex::new("(?i)^[ -~]$").unwrap();
+        for c in '\u{80}'..=char::MAX {
+            let text = String::from(c);
+            assert_eq!(printable.is_match(&text), folds_to_ascii(&text), "U+{:04X}", u32::from(c));
+        }
+        assert!(folds_to_ascii("\u{17F}") && folds_to_ascii("日本 \u{212A}"));
+        assert!(!folds_to_ascii("Task – é"));
+    }
+
+    /// Every place that asks for the literals first still finds a match whose
+    /// letters are written with those two characters, or that stands next to
+    /// text outside ASCII.
+    #[test]
+    fn a_match_with_folded_letters_is_found_by_every_kind_of_rule() {
+        let raw = r"(?i)\bask_secret\b";
+        for (text, hit) in [
+            ("ask_secret", true),
+            ("AS\u{212A}_SECRET", true),
+            ("a\u{17F}\u{212A}_\u{17F}ecret", true),
+            ("– ask_secret 設定", true),
+            ("é ask_secret", true),
+            // `\b` knows letters outside ASCII and combining marks.
+            ("éask_secret", false),
+            ("ask_secret設定", false),
+            ("ask_secret\u{301}", false),
+            ("ask-secret é", false),
+        ] {
+            let run = ActionMatch { pattern: Some(raw.into()), ..ActionMatch::default() };
+            assert_eq!(CommandMatcher::new(&run).unwrap().matches(&cmd("curl", &[text])), hit, "run: {text}");
+            let mut assigned = cmd("curl", &["é"]);
+            assigned.env = vec![("NAME".into(), text.into())];
+            assert_eq!(CommandMatcher::new(&run).unwrap().matches(&assigned), hit, "assignment: {text}");
+            let tool = ActionMatch { tool: strs(&["mcp__x"]), pattern: Some(raw.into()), ..ActionMatch::default() };
+            assert_eq!(ToolMatcher::new(&tool).unwrap().matches("mcp__x", &format!(r#"{{"a":"{text}"}}"#)), hit, "tool: {text}");
+            let write = rule(
+                "no-ask",
+                Level::Enforce,
+                ActionMatch { content_pattern: Some(raw.into()), ..writes(&["src/**"]) },
+            );
+            let content = format!("één\n{text}\n");
+            assert_eq!(rule_matches_write_content(&write, "src/a.ts", &content), hit, "write: {text}");
+            let lines: Vec<_> =
+                evaluate_write_content(&plan(vec![write]), "Write", "src/a.ts", &content).iter().map(|f| f.line).collect();
+            assert_eq!(lines, if hit { vec![Some(2)] } else { vec![] }, "write: {text}");
+        }
+    }
+
+    #[test]
+    fn the_literal_search_finds_what_a_plain_comparison_finds() {
+        fn plain(haystack: &str, needle: &str) -> bool {
+            haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        }
+        const BYTES: &[&str] = &["a", "A", "k", "K", "e", "-", "0", "(", "\u{212A}", "é", " ", "zz", "Z"];
+        let mut seed = 0x5eed_0028_u64;
+        let mut text = |most: usize| -> String {
+            let mut below = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as usize % n
+            };
+            (0..below(most + 1)).map(|_| BYTES[below(BYTES.len())]).collect()
+        };
+        let (mut found, mut not_found) = (0, 0);
+        for _ in 0..40_000 {
+            let needle: String = text(3).chars().filter(char::is_ascii).collect::<String>().to_ascii_lowercase();
+            let haystack = text(if found % 2 == 0 { 6 } else { 90 });
+            if needle.is_empty() {
+                continue;
+            }
+            let expected = plain(&haystack, &needle);
+            assert_eq!(contains_ascii_case_insensitive(&haystack, &needle), expected, "{needle:?} in {haystack:?}");
+            *(if expected { &mut found } else { &mut not_found }) += 1;
+        }
+        assert!(found > 5_000 && not_found > 5_000, "{found} found, {not_found} not");
+        for (haystack, needle) in [("Key", "key"), ("xxKEY", "key"), ("KEYxx", "key"), ("k", "k"), ("=0", "=0"), ("ke", "key"), ("", "k")] {
+            assert_eq!(contains_ascii_case_insensitive(haystack, needle), plain(haystack, needle), "{needle:?} in {haystack:?}");
+        }
+    }
+
+    #[test]
     fn extract_required_literals_sound_and_selective() {
-        // Prompt examples.
         assert_eq!(
             extract_required_literals(r"(?i)\bcore\.hooksPath\b|GIT_CONFIG_(PARAMETERS|KEY_\d+).*hooksPath"),
             Some(strs(&["git_config_", "core.hookspath"]))
@@ -4072,6 +4087,15 @@ mod tests {
         ] {
             assert_eq!(extract_required_literals(pat), None, "expected None for {pat:?}");
         }
+
+        // A list of words up to the cap; a word that holds another counts for nothing.
+        let words = |n: usize| (0..n).map(|i| format!("w{i:04}")).collect::<Vec<_>>();
+        let list = |words: &[String]| extract_required_literals(&format!(r"\b({})\b", words.join("|")));
+        assert_eq!(list(&words(32)), Some(words(32)));
+        assert_eq!(list(&words(33)), None);
+        assert_eq!(list(&words(5_000)), None);
+        let longer: Vec<_> = words(32).iter().flat_map(|w| [w.clone(), format!("{w}x"), format!("{w}y")]).collect();
+        assert_eq!(list(&longer), Some(words(32)));
 
         // Flag-scoped groups, named groups, and character classes with tricky `]`.
         assert_eq!(extract_required_literals(r"(?i:FOO)"), Some(strs(&["foo"])));
@@ -4337,6 +4361,7 @@ mod tests {
             (".", &["x", "{"]), (r"\d", &["7"]), (r"\s+", &[" "]), (r"\S*", &["", "ab"]), (r"\w", &["n"]), (r"\t", &["\t"]),
             ("[ab]", &["a", "b"]), ("[^a]", &["b"]), ("[]a]", &["]", "a"]), ("[[:digit:]x]", &["1", "x"]), (r"[\]b]", &["]", "b"]),
             (r"\x41", &["A"]), (r"\pL", &["q"]), (r"\p{L}", &["q"]),
+            ("é", &["é", "É"]), ("日", &["日"]), ("[ß-ü]", &["é", "ß"]), ("[^k]", &["–", "\u{301}"]), ("ſ", &["ſ", "s"]),
         ];
         const NO_WIDTH: &[&str] =
             &["^", "$", r"\b", r"\B", r"\<", r"\>", r"\b{start}", r"\b{end}", r"\b{start-half}", r"\A", r"\z", "(?i)", "(?s-i)", "(?:)"];
@@ -4401,13 +4426,20 @@ mod tests {
             let regex = Pattern::new();
             let Some(literals) = extract_required_literals(&pattern) else { continue };
             filtered += 1;
-            for text in [text.clone(), format!("git {text} x"), text.to_ascii_uppercase(), format!("a{text}7")] {
+            for text in [
+                text.clone(),
+                format!("git {text} x"),
+                text.to_ascii_uppercase(),
+                format!("a{text}7"),
+                format!("é{text}"),
+                format!("{text}\u{301}"),
+                format!("設定\n– {text} –\n"),
+                text.replace(['k', 'K'], "\u{212A}"),
+                text.replace(['s', 'S'], "\u{17F}"),
+            ] {
                 if regex.is_match(&pattern, &text) {
                     matched += 1;
-                    assert!(
-                        literals.iter().any(|literal| contains_ascii_case_insensitive(&text, literal)),
-                        "`{pattern}` matches `{text}`, and none of {literals:?} is in it"
-                    );
+                    assert!(!no_literal_in(&literals, &text), "`{pattern}` matches `{text}`, and none of {literals:?} is in it");
                 }
             }
         }
@@ -4442,7 +4474,6 @@ mod tests {
         assert!(CompiledActionSet::new(&plan(vec![])).is_empty());
     }
 
-    // The tests below call `render.rs`.
 
     #[test]
     fn evaluate_command_renders_findings() {
@@ -4837,8 +4868,8 @@ mod tests {
         assert_eq!(fs.len(), 1);
         assert_eq!((fs[0].path.as_deref(), fs[0].observed.as_deref()), (Some(".env"), Some("cat .env .env")));
         assert_eq!(fs[0].message, "Do not read .env.");
-        // Every path reaches `normalize_path` exactly as written: an earlier
-        // `cd` on the line is not followed.
+        // Every path reaches `normalize_path` exactly as written: these
+        // commands carry no directory a `cd` led to.
         let seen = std::cell::RefCell::new(Vec::new());
         let record = |raw: &str| {
             seen.borrow_mut().push(raw.to_owned());

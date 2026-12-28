@@ -112,6 +112,21 @@ pub(crate) fn settle_gate(ctx: &Ctx<'_>, elapsed: Duration) {
     }
 }
 
+/// How long a Stop may take when it needs lines of files that git may have to
+/// fetch, and how much of that `git` gets. Only a sparse checkout of a clone
+/// made with `--filter` has such files. Most remotes answer in this time, and
+/// the harness gives the hook 10 s. A plan with command checks has 2 s more
+/// than those may take, which this stays under.
+const FETCH_TOTAL: Duration = Duration::from_millis(2000);
+const FETCH_GIT: Duration = Duration::from_millis(1800);
+
+/// Extends the watchdog to `FETCH_TOTAL`, and returns the deadline of the
+/// `git` that may fetch.
+pub(crate) fn fetch_deadline(ctx: &Ctx<'_>) -> Instant {
+    watchdog::extend_to(ctx.started() + FETCH_TOTAL * deadline_scale());
+    ctx.started() + FETCH_GIT * deadline_scale()
+}
+
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
 /// `0` or `off` disables recording; a positive integer overrides the threshold
 /// in milliseconds (capped at 60 s).
@@ -153,17 +168,45 @@ pub(crate) struct FailTarget {
     surface: &'static str,
     /// `tool_use_id`: several handlers failing on one call count once.
     call: Option<String>,
+    /// A Stop of a turn that a block already keeps going. When it gets no
+    /// answer either, `fail_closed` lets it end: the breaker does not count
+    /// these, so nothing else would.
+    continued: bool,
+}
+
+/// The error of a call that needed `git` and got no answer from it: a slow
+/// disk, a large change, a repository `git` refuses. The call is let through
+/// and the user is told, but nothing is wrong with Ratchet, and the rules that
+/// need no `git` work, so the breaker does not count it.
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// What `git` answered, or a `NoAnswer` with the same text.
+pub(crate) fn answered<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    result.map_err(|e| NoAnswer(format!("{e:#}")).into())
 }
 
 impl FailTarget {
     fn record(&self, reason: &str) {
-        state::record_fail_open(
-            &self.state_dir,
-            &self.session_id,
-            self.surface,
-            reason,
-            self.call.as_deref(),
-        );
+        self.record_with(state::record_fail_open, reason);
+    }
+
+    /// The call was let through because it ran out of time, or `git` gave no
+    /// answer: the breaker does not count it.
+    fn record_unanswered(&self, reason: &str) {
+        self.record_with(state::record_unanswered, reason);
+    }
+
+    fn record_with(&self, record: fn(&Path, &str, &str, &str, Option<&str>), reason: &str) {
+        record(&self.state_dir, &self.session_id, self.surface, reason, self.call.as_deref());
     }
 
     /// The watchdog answered for the repository's strictness (a deny or a
@@ -513,9 +556,10 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
             }
             // `try_lock`: never wait on a main thread that is stuck.
             let target = WATCHDOG_TARGET.try_lock().ok().and_then(|guard| guard.clone());
-            let Some(mut out) = answer else {
+            let ends = ev == HookEventName::Stop && target.as_ref().is_some_and(|t| t.continued);
+            let Some(mut out) = answer.filter(|_| !ends) else {
                 if let Some(target) = &target {
-                    target.record("internal deadline exceeded");
+                    target.record_unanswered("internal deadline exceeded");
                 }
                 return 0;
             };
@@ -763,11 +807,15 @@ fn finish_caught_dispatch(
     fail_closed: bool,
     hint_cwd: Option<&Path>,
 ) -> HookOutput {
+    let mut counts = true;
     let reason = match result {
         // An async handler's output would reach the model: print nothing.
         Ok(Ok(_)) if options.quiet => return HookOutput::silent(),
         Ok(Ok(output)) => return output,
-        Ok(Err(err)) => format!("{err:#}"),
+        Ok(Err(err)) => {
+            counts = !err.is::<NoAnswer>();
+            format!("{err:#}")
+        }
         Err(panic) => {
             let text = panic
                 .downcast_ref::<&str>()
@@ -779,9 +827,13 @@ fn finish_caught_dispatch(
     };
     if let Some(target) = &target {
         // Recording must not turn into a failure of its own.
-        let _ = catch_unwind(AssertUnwindSafe(|| target.record(&reason)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if counts { target.record(&reason) } else { target.record_unanswered(&reason) }
+        }));
     }
+    let ends = !counts && target.as_ref().is_some_and(|t| t.continued);
     let should_fail_closed = !options.quiet
+        && !ends
         && (fail_closed
             || catch_unwind(AssertUnwindSafe(|| repo_has_fail_closed(hint_cwd))).unwrap_or(false));
     if should_fail_closed {
@@ -961,11 +1013,7 @@ fn handle_stale_stamp(
             // handler, so PreToolUse is also allowed to repair local hooks.
             // Committed `--shared` hooks are never overwritten automatically.
             let is_shared = ratchet_io::harness::adapter(harness).has_shared_hooks(root);
-            let synced = if is_shared {
-                false
-            } else {
-                auto_resync_hooks(root, state_dir, plan, harness, expected)
-            };
+            let synced = !is_shared && auto_resync_hooks(root, state_dir, plan, harness, expected);
             if !quiet && due {
                 let msg = if synced {
                     STALE_UPDATED_MSG
@@ -1041,6 +1089,7 @@ fn prepare_session_run(
             session_id: session_id.to_owned(),
             surface: event.as_str(),
             call: call.clone(),
+            continued: matches!(parsed, HookEvent::Stop(input) if input.stop_hook_active),
         };
         if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
             *slot = Some(fail_target.clone());
@@ -1436,7 +1485,7 @@ fn dispatch_parsed_batch(
                 }
             }
             PreToolDecision::Allow => {
-                if rewritten.is_none() && carries_updated_input(&out) {
+                if rewritten.is_none() && codex::is_rewrite(&out) {
                     rewritten = Some(out);
                 }
             }
@@ -1453,13 +1502,6 @@ fn dispatch_parsed_batch(
         Some(out) if warnings.is_empty() => Ok(out),
         _ => Ok(HookOutput::system_message(&warnings)),
     }
-}
-
-/// An allow that rewrites the call's input (`capture_exit`).
-fn carries_updated_input(out: &HookOutput) -> bool {
-    !out.stdout.is_empty()
-        && serde_json::from_str::<serde_json::Value>(&out.stdout)
-            .is_ok_and(|v| v.pointer("/hookSpecificOutput/updatedInput").is_some())
 }
 
 fn dispatch(
@@ -1557,21 +1599,43 @@ pub(crate) fn log_event(
     rule_id: Option<&str>,
     detail: String,
 ) {
-    let _ = state::append_event(
-        ctx.state_dir,
-        &Event {
-            ts: state::now_secs(),
-            kind,
-            session_id: session_id.to_owned(),
-            surface: surface.as_str().to_owned(),
-            rule_id: rule_id.map(str::to_owned),
-            detail,
-            duration_ms: None,
-        },
-    );
+    let _ = state::append_event(ctx.state_dir, &new_event(kind, session_id, surface, rule_id, detail));
+}
+
+fn new_event(
+    kind: EventKind,
+    session_id: &str,
+    surface: HookEventName,
+    rule_id: Option<&str>,
+    detail: String,
+) -> Event {
+    Event {
+        ts: state::now_secs(),
+        kind,
+        session_id: session_id.to_owned(),
+        surface: surface.as_str().to_owned(),
+        rule_id: rule_id.map(str::to_owned),
+        detail,
+        duration_ms: None,
+    }
 }
 
 pub(crate) fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding: &Finding) {
+    let _ = state::append_event(ctx.state_dir, &finding_event(session_id, surface, finding));
+}
+
+/// The events of a whole Stop, written together: a session that adds
+/// generated code can have thousands of findings.
+pub(crate) fn log_findings<'f>(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    surface: HookEventName,
+    findings: impl Iterator<Item = &'f Finding>,
+) {
+    let _ = state::append_events(ctx.state_dir, findings.map(|f| finding_event(session_id, surface, f)));
+}
+
+fn finding_event(session_id: &str, surface: HookEventName, finding: &Finding) -> Event {
     let kind = match finding.level {
         Level::Enforce => EventKind::Violation,
         Level::Ask => EventKind::Ask,
@@ -1585,7 +1649,7 @@ pub(crate) fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventNam
         (_, None, _, Some(observed)) => observed.clone(),
         (_, None, _, None) => String::new(),
     };
-    log_event(ctx, kind, session_id, surface, Some(&finding.rule_id), detail);
+    new_event(kind, session_id, surface, Some(&finding.rule_id), detail)
 }
 
 /// User-only output: `lines` plus the pending once-per-session lines (the

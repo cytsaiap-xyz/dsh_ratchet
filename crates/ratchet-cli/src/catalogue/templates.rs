@@ -687,7 +687,6 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
     false
 }
 
-#[inline]
 /// The commands that "run the tests before committing" and the like name, in
 /// the form of a `before:` item. Empty when the sentences name none.
 fn commands_after_the_tests<'t>(texts: impl Iterator<Item = &'t str>) -> Vec<String> {
@@ -736,6 +735,11 @@ fn what_to_do(text: &str) -> &str {
         _ => text,
     }
 }
+
+// A quoted span with one of these after or before it is banned in one place
+// only: "never use `X` in tests", "in tests, never use `X`".
+static WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])"));
+static LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s"));
 
 /// "Ask the user", "get explicit approval", "check with me first".
 static ASK: LazyLock<String> = LazyLock::new(|| {
@@ -2125,11 +2129,7 @@ impl<'a> Builder<'a> {
                     &["it.only('works', () => {})", "  describe.skip('suite', fn)"],
                     &["it('works', () => {})", "const x = \"it.skip(\";", "// it.skip('works', () => {})"],
                 ),
-                Language::Unknown => {
-                    if !skipped_hits.is_empty() {
-                        self.defer(&skipped_hits, "language not detected; cannot choose test-skip pattern");
-                    }
-                }
+                Language::Unknown => self.defer(&skipped_hits, "language not detected; cannot choose test-skip pattern"),
             }
         }
 
@@ -2287,11 +2287,7 @@ impl<'a> Builder<'a> {
                         valid,
                     )
                 }
-                Language::Unknown => {
-                    if !suppress_hits.is_empty() {
-                        self.defer(&suppress_hits, "language not detected; cannot choose suppression pattern");
-                    }
-                }
+                Language::Unknown => self.defer(&suppress_hits, "language not detected; cannot choose suppression pattern"),
             }
         }
 
@@ -2641,14 +2637,8 @@ impl<'a> Builder<'a> {
         static ASKING: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:ask\w*|the\s+user|a\s+human|explicit\w*|approv\w*|permission|confirm\w*|instruct\w*|told|request\w*|sign-?off|consent|authori[sz]\w*)\b")
         });
-        static RUN_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])")
-        });
         static RUN_NO_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^[\s)*_]*(?:in|for|on|across)\s+(?:(?:this|the|our|any|all|new)\s+)?(?:repo(?:sitory)?|codebase|project|code|source|files?|places?|cases?|circumstances?|reason|situations?)\b|^[\s)*_]*(?:for|under)\s+any\b|^\W*$")
-        });
-        static RUN_LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
         });
         // Right after the command list (`a` / `b`): the ban is on the
         // commands run together, not on each alone.
@@ -2757,8 +2747,8 @@ impl<'a> Builder<'a> {
                 let (only_sometimes, narrower) = if english {
                     let before = &bytes[..match_start];
                     let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
-                    let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
-                        || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
+                    let scoped = (WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
+                        || (LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
                     // The clause of the ban: from the last `;`, `:` or
                     // sentence end before it to the first one after.
                     let is_break = |s: &[u8], i: usize| match s[i] {
@@ -2801,10 +2791,6 @@ impl<'a> Builder<'a> {
                         last_defer = Some("the quoted text is not a plain command");
                         continue;
                     }
-                    if words.is_empty() {
-                        last_defer = Some("the quoted text is not a plain command");
-                        continue;
-                    }
                     // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
                     if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
                         last_defer = Some("bare subcommand without a program name");
@@ -2841,8 +2827,7 @@ impl<'a> Builder<'a> {
                         }
                         Some(_) => PROGRAM_RE.is_match(words[0].as_bytes()),
                     };
-                    let shape_ok = !words.is_empty()
-                        && words.len() <= 6
+                    let shape_ok = words.len() <= 6
                         && words.iter().all(|w| WORD_RE.is_match(w.as_bytes()))
                         && prog_ok;
                     if !shape_ok {
@@ -3568,14 +3553,8 @@ impl<'a> Builder<'a> {
         static STRONG_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^[\s)*_]*(?:inside|within|outside(?:\s+of)?|when|while|during|unless|except|if|until)\b")
         });
-        static WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])")
-        });
         static NO_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^[\s)*_]*(?:in|for|on|across)\s+(?:(?:this|the|our|any|all|new)\s+)?(?:repo(?:sitory)?|codebase|project|code|source|files?|places?|cases?)\b|^[\s)*_]*(?:for|under)\s+any\b")
-        });
-        static LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
         });
         // 「Server Actions の中で `X` を使わない」「〜の場合は」
         static JA_STRONG_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {

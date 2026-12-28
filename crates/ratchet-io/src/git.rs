@@ -2,18 +2,20 @@
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
 //! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
-//! most four of them.
+//! most four of them, up to four more in a sparse checkout of a clone made
+//! with `--filter`, and a few short ones more where it makes the copy that
+//! saves the later calls their reads (`Settled`).
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
 //! (rename source, hunk ranges, hunk body lines; for binary files the
 //! content identity). It deliberately leaves out the `index` line, modes and
 //! the function context after `@@`, so the same content gives the same hash
-//! whether the file is untracked, staged or committed.
+//! whether the file is untracked, staged or committed. Only a file that is not
+//! checked out can have a hash of its object ids instead (`NotCheckedOut`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +40,10 @@ const MAX_CHILD_OUTPUT: u64 = 64 * 1024 * 1024;
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 /// Untracked files beyond this many are identified by size and mtime only.
 const MAX_UNTRACKED_READ: usize = 400;
+/// An untracked file up to this size is read whether its content is wanted or
+/// not. That costs little, and its hash stays the same when it is committed or
+/// written again as it was.
+const SMALL_UNTRACKED_BYTES: u64 = 16 * 1024;
 /// Untracked files that one thread reads at a time. Below two such parts one
 /// thread reads them all.
 const UNTRACKED_PART: usize = 16;
@@ -94,22 +100,37 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// The git command in `args`, for messages: what comes after the settings.
+fn command_name<'a>(args: &[&'a str]) -> &'a str {
+    let settings = args.chunks(2).take_while(|pair| pair[0] == "-c").count();
+    args.get(2 * settings).copied().unwrap_or("")
+}
+
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     run_on_index(root, args, None, deadline)
 }
 
+/// For every git on a copy of the index, which may write it again. With these
+/// settings on, git would write a form that `walk_index` does not read. To git
+/// before 2.36 `core.fsmonitor=false` names a hook; no value is off for all.
+const PLAIN_INDEX: [&str; 6] = ["-c", "core.fsmonitor=", "-c", "core.splitIndex=false", "-c", "index.sparse=false"];
+
 /// `run` with `index` in place of the repository's own index.
 fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
-    let mut command = git_command(root, args);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", paths::for_git(index).as_os_str());
-    }
+    let mut command = match index {
+        Some(index) => {
+            let mut command = git_command(root, &[&PLAIN_INDEX[..], args].concat());
+            command.env("GIT_INDEX_FILE", paths::for_git(index).as_os_str());
+            command
+        }
+        None => git_command(root, args),
+    };
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -179,11 +200,11 @@ fn run_reading<T: Send + 'static>(
     deadline: Instant,
     read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
 ) -> Result<(Option<i32>, T)> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
     let mut child = git_command(root, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -493,12 +514,17 @@ fn empty_tree(root: &Path) -> &'static str {
 /// `parse_diff_impl` reads one form of the output, so what the user's
 /// configuration would change in it is asked for here. With
 /// `diff.interHunkContext` git joins hunks and prints the lines between them,
-/// and with `diff.submodule` a submodule that moved is not a file. See
+/// and with `diff.submodule` a submodule that moved is not a file. With
+/// `diff.algorithm=histogram` a JSON file of 30,000 lines written anew costs
+/// git 25 times the instructions, and of lines that moved or repeat, others
+/// count as added than in CI, where nothing is set. `myers` is the default
+/// of git, and as an option it wins over `diff.<driver>.algorithm` too. See
 /// `git_command` for what has no option of its own.
-const DIFF_ARGS: [&str; 10] = [
+const DIFF_ARGS: [&str; 11] = [
     "diff",
     "-U0",
     "--inter-hunk-context=0",
+    "--diff-algorithm=myers",
     "--submodule=short",
     "--no-color",
     "--no-ext-diff",
@@ -507,6 +533,9 @@ const DIFF_ARGS: [&str; 10] = [
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
+/// Lists the changed files without opening any that git has hashed. Read by
+/// `parse_raw_diff`.
+const RAW_ARGS: [&str; 6] = ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"];
 
 fn mtime_secs(meta: &std::fs::Metadata) -> Option<u64> {
     meta.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
@@ -580,13 +609,14 @@ pub(crate) fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// One untracked file as a change, in the same canonical form an added file
-/// has in a diff. `keep_lines`: fill `FileChange::lines` too. `buf` is only
-/// lent, so that a run of files is read into one buffer.
+/// has in a diff. `read_content`: whether a file of that many bytes may be
+/// read. `keep_lines`: fill `FileChange::lines` too. `buf` is only lent, so
+/// that a run of files is read into one buffer.
 fn untracked_change(
     root: &Path,
     rel: &str,
     started: Option<u64>,
-    read_content: bool,
+    read_content: impl Fn(u64) -> bool,
     keep_lines: bool,
     buf: &mut Vec<u8>,
 ) -> Option<FileChange> {
@@ -605,7 +635,7 @@ fn untracked_change(
         pre_session,
         binary: false,
     };
-    let content = if read_content && meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES {
+    let content = if meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES && read_content(meta.len()) {
         buf.clear();
         std::fs::File::open(&abs).and_then(|mut file| file.read_to_end(buf)).ok().map(|_| buf.as_slice())
     } else {
@@ -651,12 +681,16 @@ fn untracked_change(
     Some(change)
 }
 
-/// `untracked_change` of every path, in their order. A long list is shared
-/// out between threads. An error when `deadline` passes first.
+/// `untracked_change` of every path, in their order, without the content of a
+/// larger file `want_content` is false for. Which files are among the first
+/// `MAX_UNTRACKED_READ` does not depend on it: a file that is wanted has the
+/// same hash whatever else is. A long list is shared out between threads. An
+/// error when `deadline` passes first.
 fn untracked_changes(
     root: &Path,
     rels: &[String],
     started: Option<u64>,
+    want_content: WantContent<'_>,
     want_lines: WantLines<'_>,
     deadline: Instant,
 ) -> Result<Vec<FileChange>> {
@@ -679,7 +713,8 @@ fn untracked_changes(
             let changes: Vec<FileChange> = part
                 .filter_map(|(rel, i)| {
                     let read = i < MAX_UNTRACKED_READ;
-                    untracked_change(root, rel, started, read, read && want_lines(rel), &mut buf)
+                    let read_content = |size| read && (size <= SMALL_UNTRACKED_BYTES || want_content(rel));
+                    untracked_change(root, rel, started, read_content, read && want_lines(rel), &mut buf)
                 })
                 .collect();
             done.push((start, changes));
@@ -755,6 +790,26 @@ fn has_ignorecase_config(root: &Path) -> bool {
     false
 }
 
+/// Whether the repository has a sparse checkout now: git leaves its patterns
+/// in place when it is turned off. `git sparse-checkout` writes the setting
+/// to the configuration of the worktree, which goes before the common one.
+fn has_sparse_checkout(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    if !gd.join("info/sparse-checkout").is_file() {
+        return false;
+    }
+    let mut on = false;
+    for config in [common_dir(&gd).join("config"), gd.join("config.worktree")] {
+        let Ok(text) = std::fs::read_to_string(config) else { continue };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim().eq_ignore_ascii_case("sparsecheckout") {
+                on = value.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    on
+}
+
 /// True when the repo is large enough for the parallel index-guided untracked
 /// scan to beat single-threaded `git ls-files --others`.
 fn should_use_fast_untracked(root: &Path) -> bool {
@@ -763,40 +818,24 @@ fn should_use_fast_untracked(root: &Path) -> bool {
     }
     let Some(gd) = git_dir(root) else { return false };
     let Ok(meta) = std::fs::metadata(gd.join("index")) else { return false };
-    meta.len() >= FAST_UNTRACKED_INDEX_BYTES && !has_ignorecase_config(root)
+    meta.len() >= FAST_UNTRACKED_INDEX_BYTES && !has_ignorecase_config(root) && !is_sparse_index(&gd.join("index"))
 }
 
-/// Fast non-cryptographic hasher for internal git index path lookups
-/// (not exposed to untrusted network keys).
-#[derive(Default, Clone, Copy)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-    fn build_hasher(&self) -> FastHasher {
-        FastHasher(0xcbf29ce484222325)
-    }
+/// Whether the index has folders in place of the files outside a sparse
+/// checkout. For the index-guided scan git would first unfold them all, twice,
+/// where its own search leaves them folded. The mark is an empty extension
+/// that git writes last, or last but one; bytes that look like it by chance
+/// cost no more than the faster way.
+fn is_sparse_index(index: &Path) -> bool {
+    let end = || {
+        let mut file = std::fs::File::open(index)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(128)))?;
+        let mut end = Vec::new();
+        file.read_to_end(&mut end).map(|_| end)
+    };
+    end().is_ok_and(|end: Vec<u8>| end.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"))
 }
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
-    }
-}
-
-type FastSet<T> = HashSet<T, FastBuildHasher>;
 
 /// Scans one tracked directory `abs_dir` (whose repo-relative path is in
 /// `rel_buf`), pushing tracked subdirectories to `next_dirs`, untracked
@@ -804,8 +843,8 @@ type FastSet<T> = HashSet<T, FastBuildHasher>;
 fn scan_tracked_dir(
     abs_dir: &Path,
     rel_buf: &mut Vec<u8>,
-    tracked_files: &FastSet<&[u8]>,
-    tracked_dirs: &FastSet<&[u8]>,
+    tracked_files: &HashSet<&[u8]>,
+    tracked_dirs: &HashSet<&[u8]>,
     next_dirs: &mut Vec<(PathBuf, Vec<u8>)>,
     untracked_files: &mut Vec<String>,
     untracked_dirs: &mut Vec<String>,
@@ -847,7 +886,7 @@ fn scan_tracked_dir(
 ///    and expands only non-ignored untracked directories with targeted
 ///    `git ls-files --others --exclude-standard -z -- <dirs...>`.
 ///
-/// Produces 100% identical results to `git ls-files --others --exclude-standard -z`.
+/// The answer is that of `untracked_files_git`.
 fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>> {
     let cached = run(root, &["ls-files", "-z"], deadline)?;
     if !cached.ok() {
@@ -855,13 +894,17 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     }
 
     let est_files = (cached.stdout.len() / 64).max(64);
-    let mut tracked_files: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files, FastBuildHasher);
-    let mut tracked_dirs: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files / 4, FastBuildHasher);
+    let mut tracked_files: HashSet<&[u8]> = HashSet::with_capacity(est_files);
+    let mut tracked_dirs: HashSet<&[u8]> = HashSet::with_capacity(est_files / 4);
+    let mut gitignores: Vec<&[u8]> = Vec::new();
     for path in cached.stdout.split(|b| *b == 0) {
         if path.is_empty() {
             continue;
         }
         tracked_files.insert(path);
+        if path.ends_with(b".gitignore") {
+            gitignores.push(path);
+        }
         let mut slice = path;
         while let Some(pos) = slice.iter().rposition(|&b| b == b'/') {
             slice = &slice[..pos];
@@ -976,7 +1019,20 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
         stdin_buf.push(b'/');
         stdin_buf.push(0);
     }
-    let check = run_with_stdin(root, &["check-ignore", "--stdin", "-z"], stdin_buf, deadline)?;
+    // No candidate is a file of the index. Without `--no-index` git holds each
+    // of them against every path there all the same, and with thousands of both
+    // that takes seconds. It also reads a `.gitignore` from the index that is
+    // not checked out, so in a sparse checkout it has to see the index, and so
+    // it does where such a file is missing for another reason.
+    let is_file = |path: &&[u8]| {
+        std::str::from_utf8(path).is_ok_and(|path| std::fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file()))
+    };
+    let args: &[&str] = if has_sparse_checkout(root) || !gitignores.iter().all(is_file) {
+        &["check-ignore", "--stdin", "-z"]
+    } else {
+        &["check-ignore", "--no-index", "--stdin", "-z"]
+    };
+    let check = run_with_stdin(root, args, stdin_buf, deadline)?;
     if !matches!(check.code, Some(0) | Some(1)) {
         bail!("git check-ignore: exit {:?}", check.code);
     }
@@ -1030,26 +1086,115 @@ const MIN_UNSETTLED_BYTES: u64 = 1024 * 1024;
 /// An index of fewer files than this is not worth a look.
 const MIN_SETTLED_INDEX_BYTES: u64 = 4096;
 const SETTLED_PREFIX: &str = "git-index-";
-/// Followed by the time in seconds and the process id.
+/// Followed by the time in seconds, the process id and more (`name_beside`).
 const SETTLED_TMP_PREFIX: &str = "git-index-tmp-";
 /// A copy still being made after this long was left by a hook that was ended,
 /// and so was the lock.
 const SETTLED_TMP_SECS: u64 = 60;
+/// The copy of another repository goes after this long: a worktree that is
+/// gone does not make a new one, and any other can.
+const SETTLED_UNUSED_SECS: u64 = 14 * 24 * 60 * 60;
 /// Held by the one call that makes a copy. It is left there when git could not
 /// make or read one, so that the next calls do not all try again.
 const SETTLED_LOCK_FILE: &str = "git-index.lock";
+/// The same for a call that renews a copy (`Settled::renew`).
+const SETTLED_RENEW_FILE: &str = "git-index.renew";
+/// A diff on a copy that takes no longer has read few files, if any. Most of
+/// it is the time git takes to start.
+const SHORT_DIFF: Duration = Duration::from_millis(if cfg!(windows) { 60 } else { 10 });
 /// Index extensions a copy may have: the cached trees, resolved conflicts,
 /// the untracked cache, and the two that say where things are. Others tie
 /// the index to a second file or to a running process.
 const SETTLED_EXTENSIONS: [&[u8]; 5] = [b"TREE", b"REUC", b"UNTR", b"EOIE", b"IEOT"];
 
-/// How many bytes of tracked files have an mtime in the second the index was
-/// written in (`written`), or later. git cannot tell from their `stat` that
-/// they are unchanged, so it reads and hashes them on every `git diff` until
-/// a command that writes the index has run: in a fresh clone or worktree that
-/// is every file written in the last second of the checkout. `None` when the
-/// index (with SHA-1 ids) is not in a form this reads.
-fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
+/// The attributes that can have git convert a file between the repository and
+/// the checkout: the ends of lines first, then the others.
+const CONVERTING: [&str; 6] = ["text", "eol", "crlf", "filter", "ident", "working-tree-encoding"];
+/// The bits of an index entry's mode that say what it is, and two kinds.
+const KIND: u32 = 0o170_000;
+const SYMLINK: u32 = 0o120_000;
+const SUBMODULE: u32 = 0o160_000;
+
+/// A time as git's index has it: seconds since 1970 and nanoseconds.
+type IndexTime = (u32, u32);
+
+fn index_time(time: SystemTime) -> Option<IndexTime> {
+    let since = time.duration_since(UNIX_EPOCH).ok()?;
+    Some((u32::try_from(since.as_secs()).ok()?, since.subsec_nanos()))
+}
+
+/// The second a file written from now on has at the least. Just after a second
+/// began the kernel can still give out the one before (`MTIME_SLACK_MS`).
+fn file_secs() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    now.saturating_sub(Duration::from_millis(MTIME_SLACK_MS)).as_secs()
+}
+
+/// What git compares to tell whether a file is as it was.
+#[derive(PartialEq, Clone, Copy)]
+struct Stat {
+    mtime: IndexTime,
+    ctime: IndexTime,
+    ino: u32,
+    size: u32,
+}
+
+impl Stat {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Option<Stat> {
+        use std::os::unix::fs::MetadataExt;
+        let time = |secs: i64, nanos: i64| Some((u32::try_from(secs).ok()?, u32::try_from(nanos).ok()?));
+        Some(Stat {
+            mtime: time(meta.mtime(), meta.mtime_nsec())?,
+            ctime: time(meta.ctime(), meta.ctime_nsec())?,
+            // The index has the low half of both.
+            ino: meta.ino() as u32,
+            size: meta.size() as u32,
+        })
+    }
+
+    /// With the time of creation for `ctime` and no `ino`, as in git there.
+    #[cfg(not(unix))]
+    fn of(meta: &std::fs::Metadata) -> Option<Stat> {
+        let (mtime, ctime) = (index_time(meta.modified().ok()?)?, index_time(meta.created().ok()?)?);
+        Some(Stat { mtime, ctime, ino: 0, size: meta.len() as u32 })
+    }
+}
+
+/// The folder with the settings of the user for git, when `~/.gitconfig` is
+/// not where they are.
+fn user_git_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    Some(xdg.or_else(|| Some(paths::home_dir()?.join(".config")))?.join("git"))
+}
+
+/// When the last of `files` was changed. A device has no settings, and on
+/// macOS `/dev/null` has a new time whenever some program writes to it.
+fn last_change(files: &[PathBuf]) -> Option<IndexTime> {
+    let metas = files.iter().filter_map(|file| std::fs::metadata(file).ok()).filter(|meta| meta.is_file() || meta.is_dir());
+    metas.filter_map(|meta| Stat::of(&meta)).map(|is| is.mtime.max(is.ctime)).max()
+}
+
+struct IndexEntry<'a> {
+    stat: Stat,
+    mode: u32,
+    id: &'a [u8],
+    path: &'a [u8],
+}
+
+impl IndexEntry<'_> {
+    fn file(&self, root: &Path) -> Option<PathBuf> {
+        #[cfg(unix)]
+        let path: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(self.path);
+        #[cfg(not(unix))]
+        let path = std::str::from_utf8(self.path).ok()?;
+        Some(root.join(path))
+    }
+}
+
+/// Calls `each` with the entries of `index`. `None` when the index (with
+/// SHA-1 ids) is not in a form this reads, or `each` says `None`.
+fn walk_index(index: &[u8], mut each: impl FnMut(&IndexEntry) -> Option<()>) -> Option<()> {
     const ID: usize = 20;
     let be32 = |at: usize| Some(u32::from_be_bytes(index.get(at..at + 4)?.try_into().ok()?));
     if index.get(..4)? != b"DIRC" {
@@ -1059,21 +1204,31 @@ fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
     if !(2..=4).contains(&version) {
         return None;
     }
-    let (mut at, mut total) = (12usize, 0u64);
+    let mut at = 12usize;
+    // In version 4 a name begins with a part of the one before it.
+    let mut whole = Vec::new();
     for _ in 0..count {
-        let (mtime, size) = (be32(at + 8)?, be32(at + 36)?);
-        if mtime >= written {
-            total += u64::from(size);
-        }
+        let stat = Stat {
+            ctime: (be32(at)?, be32(at + 4)?),
+            mtime: (be32(at + 8)?, be32(at + 12)?),
+            ino: be32(at + 20)?,
+            size: be32(at + 36)?,
+        };
+        let (mode, id) = (be32(at + 24)?, index.get(at + 40..at + 40 + ID)?);
         let flags = u16::from_be_bytes(index.get(at + 40 + ID..at + 42 + ID)?.try_into().ok()?);
         let extended = if version >= 3 && flags & 0x4000 != 0 { 2 } else { 0 };
         let mut name = at + 42 + ID + extended;
         if version == 4 {
             // How much of the name before it to drop, as a varint.
-            while index.get(name)? & 0x80 != 0 {
+            let mut byte = *index.get(name)?;
+            let mut drop = usize::from(byte & 0x7f);
+            while byte & 0x80 != 0 {
                 name += 1;
+                byte = *index.get(name)?;
+                drop = drop.checked_add(1)?.checked_mul(128)? | usize::from(byte & 0x7f);
             }
             name += 1;
+            whole.truncate(whole.len().checked_sub(drop)?);
         }
         let short = usize::from(flags & 0x0fff);
         let end = if version != 4 && short < 0x0fff {
@@ -1084,6 +1239,13 @@ fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
         if *index.get(end)? != 0 {
             return None;
         }
+        let path = if version == 4 {
+            whole.extend_from_slice(&index[name..end]);
+            &whole[..]
+        } else {
+            &index[name..end]
+        };
+        each(&IndexEntry { stat, mode, id, path })?;
         at = if version == 4 { end + 1 } else { at + ((end - at) / 8 + 1) * 8 };
     }
     while at + ID < index.len() {
@@ -1092,7 +1254,136 @@ fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
         }
         at = at.checked_add(8)?.checked_add(usize::try_from(be32(at + 4)?).ok()?)?;
     }
-    (at + ID == index.len()).then_some(total)
+    (at + ID == index.len()).then_some(())
+}
+
+/// How many bytes of tracked files have an mtime in the second the index was
+/// written in (`written`), or later. git cannot tell from their `stat` that
+/// they are unchanged, so it reads and hashes them on every `git diff` until
+/// a command that writes the index has run: in a fresh clone or worktree that
+/// is every file written in the last second of the checkout. `None` when the
+/// index is not in a form `walk_index` reads.
+fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
+    let mut total = 0;
+    walk_index(index, |entry| {
+        if entry.stat.mtime.0 >= written {
+            total += u64::from(entry.stat.size);
+        }
+        Some(())
+    })?;
+    Some(total)
+}
+
+/// Whether the files of `unsettled_bytes` are unchanged, told without reading
+/// them. git compares whole seconds, but the index has nanoseconds too: a file
+/// that has all of its recorded `stat`, with both times before the index was
+/// written, is the one git wrote or read then. One whose size or mtime differs
+/// in what git compares is one git will read by itself.
+///
+/// `Some` when that holds for every one of them, and git would not convert
+/// them to something else today (`is_as_stored`).
+fn settled_by_clock(root: &Path, index: &[u8], written: IndexTime, deadline: Instant) -> Option<()> {
+    // Windows has no time of the last change that nobody can put back.
+    if cfg!(not(unix)) {
+        return None;
+    }
+    // As in `can_have_copy`, or the files are elsewhere.
+    if has_setting(root, r"^(core\.(trustctime|checkstat|worktree)|extensions\.objectformat)$", deadline) {
+        return None;
+    }
+    let (mut ids, mut sizes, mut files, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    walk_index(index, |entry| {
+        let recorded = entry.stat;
+        // git asks a submodule, whatever its `stat`.
+        if recorded.mtime.0 < written.0 || entry.mode & KIND == SUBMODULE {
+            return Some(());
+        }
+        let file = entry.file(root)?;
+        let is = match std::fs::symlink_metadata(&file) {
+            Ok(meta) => Stat::of(&meta)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+            Err(_) => return None,
+        };
+        if is.mtime.0 != recorded.mtime.0 || is.size != recorded.size {
+            return Some(());
+        }
+        // Zero where the file system or this git keeps whole seconds.
+        let is_whole = recorded.mtime.1 == 0 || recorded.ctime.1 == 0;
+        if is != recorded || is_whole || recorded.mtime >= written || recorded.ctime >= written {
+            return None;
+        }
+        ids.extend_from_slice(hex(entry.id).as_bytes());
+        ids.push(b'\n');
+        sizes.push(is.size);
+        if entry.mode & KIND != SYMLINK {
+            files.push(file);
+            names.extend_from_slice(entry.path);
+            names.push(0);
+        }
+        Some(())
+    })?;
+    // What git converted at the checkout, under settings that may be gone by
+    // now, has another size than what it was made from.
+    let (as_stored, stored) = std::thread::scope(|s| {
+        let as_stored = s.spawn(|| is_as_stored(root, &files, names, deadline));
+        let stored = run_with_stdin(root, &["cat-file", "--buffer", "--batch-check=%(objectsize)"], ids, deadline);
+        (as_stored.join().ok().flatten(), stored.ok())
+    });
+    as_stored?;
+    let stored = stored?;
+    let mut stored = std::str::from_utf8(&stored.stdout).ok()?.lines();
+    let is_same = sizes.iter().all(|size| stored.next().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n as u32 == *size));
+    is_same.then_some(())
+}
+
+/// Whether a setting whose name fits `pattern` is there, or git does not say.
+fn has_setting(root: &Path, pattern: &str, deadline: Instant) -> bool {
+    run(root, &["config", "--get-regexp", pattern], deadline).map_or(true, |found| found.code != Some(1))
+}
+
+/// Whether a copy of the index says what the index does. With the first two
+/// settings git leaves out the ctime, the one thing in which a file edited
+/// with its size and mtime kept differs: it would no longer read that file.
+/// The ids of SHA-256 are longer than `walk_index` reads.
+fn can_have_copy(root: &Path, deadline: Instant) -> bool {
+    !has_setting(root, r"^(core\.(trustctime|checkstat)|extensions\.objectformat)$", deadline)
+}
+
+/// Whether git, under the attributes it finds now, takes `files` as they are.
+/// Where it converts a file, reading it can show a change nobody made, and git
+/// shows that for a file it has to read and for no other. `names` are the same
+/// files as the index has them, each with a NUL after it.
+fn is_as_stored(root: &Path, files: &[PathBuf], names: Vec<u8>, deadline: Instant) -> Option<()> {
+    let mut args = vec!["check-attr", "-z", "--stdin"];
+    args.extend(CONVERTING);
+    let out = run_with_stdin(root, &args, names, deadline).ok().filter(Output::ok)?;
+    // For each file and attribute: the name of the file, that of the
+    // attribute, and its value.
+    let mut values = out.stdout.split(|b| *b == 0).skip(2).step_by(3);
+    for file in files {
+        let mut is_set = [false; CONVERTING.len()];
+        let mut is_auto = false;
+        for (at, is_set) in is_set.iter_mut().enumerate() {
+            let value = values.next()?;
+            *is_set = value != b"unspecified" && value != b"unset";
+            // Neither changes what is in the index already.
+            is_auto |= at == 0 && (value == b"auto" || value == b"unset");
+        }
+        let [text, eol, crlf, others @ ..] = is_set;
+        if others.contains(&true) {
+            return None;
+        }
+        // Ends of lines are converted only where there is a CR.
+        if !is_auto && (text || eol || crlf) && (Instant::now() >= deadline || std::fs::read(file).ok()?.contains(&b'\r')) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The folder with the attributes of a repository that are not in the checkout.
+fn info_dir(git_dir: &Path) -> PathBuf {
+    common_dir(git_dir).join("info")
 }
 
 /// The index of a repository, and where in the state directory its settled
@@ -1100,8 +1391,8 @@ fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
 /// again: it gives the same diff, without the reads that `unsettled_bytes`
 /// counts. The index of the repository is neither written nor locked: that is
 /// for the user's own commands. A copy is named after the state of the index it
-/// was made from and never made again while it is there, so calls side by side
-/// can all read it.
+/// was made from (and of `info/attributes`) and never made again while it is
+/// there, so calls side by side can all read it.
 struct Settled {
     git_dir: PathBuf,
     own: PathBuf,
@@ -1123,50 +1414,198 @@ impl Settled {
         }
         let modified = meta.modified().ok()?;
         let since = modified.duration_since(UNIX_EPOCH).ok()?;
-        let name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
+        let mut name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
+        // Attributes that are removed leave no time behind but that of their
+        // folder, in which git writes too, as after `git gc`.
+        let attributes = std::fs::metadata(info_dir(&git_dir).join("attributes")).and_then(|meta| meta.modified());
+        if let Some((secs, nanos)) = attributes.ok().and_then(index_time) {
+            name.push_str(&format!("-{secs}.{nanos}"));
+        }
         // git runs in `root`, so the path must not depend on the folder.
         let copy = std::path::absolute(keep_in).ok()?.join(name);
         Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
     }
 
-    /// Makes the copy, unless it is not worth it or another call is at it.
-    fn make(&self, root: &Path, deadline: Instant) -> Option<()> {
+    /// The files with attributes that are not in the checkout.
+    fn attribute_files(&self) -> Vec<PathBuf> {
+        let mut files = vec![info_dir(&self.git_dir).join("attributes"), "/etc/gitattributes".into()];
+        files.extend(user_git_dir().map(|dir| dir.join("attributes")));
+        files
+    }
+
+    /// Whether there is a copy, no older than any of the files with settings
+    /// and attributes for the whole repository. By a change there git can say
+    /// something else about a file it reads, and on a copy it reads fewer.
+    fn has_copy(&self) -> bool {
+        std::fs::metadata(&self.copy).and_then(|meta| meta.modified()).is_ok_and(|made| self.is_current(made))
+    }
+
+    /// `has_copy` for a copy that was made at `made`.
+    fn is_current(&self, made: SystemTime) -> bool {
+        let mut files = self.attribute_files();
+        files.extend([common_dir(&self.git_dir).join("config"), self.git_dir.join("config.worktree"), "/etc/gitconfig".into()]);
+        files.extend(std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from));
+        files.extend(paths::home_dir().map(|home| home.join(".gitconfig")));
+        files.extend(user_git_dir().map(|dir| dir.join("config")));
+        index_time(made).is_some_and(|made| last_change(&files).is_none_or(|changed| changed < made))
+    }
+
+    /// The bytes of the index, if a copy of it is worth making.
+    fn in_doubt(&self) -> Option<Vec<u8>> {
         // Written this second it can be written again without a new time, and
         // git would be left with the same doubt.
-        let now = crate::state::now_secs();
-        if now <= self.secs {
+        if file_secs() <= self.secs {
             return None;
         }
         let bytes = std::fs::read(&self.own).ok()?;
-        if unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? < MIN_UNSETTLED_BYTES {
+        (unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? >= MIN_UNSETTLED_BYTES).then_some(bytes)
+    }
+
+    /// Makes the copy before the diff, where `settled_by_clock` shows that it
+    /// takes no more than a new time on the same index. In its last second a
+    /// checkout writes most of its files, and until there is a copy each hook
+    /// reads them all: too long, on a busy machine, for the copy that git
+    /// makes to ever have its turn.
+    fn make_by_clock(&self, root: &Path, bytes: &[u8], deadline: Instant) -> Option<()> {
+        // Not at once again after a copy that could not be used.
+        if is_recent(&self.copy.with_file_name(SETTLED_LOCK_FILE), SETTLED_TMP_SECS) {
             return None;
         }
-        // SHA-256 ids are longer.
-        let config = std::fs::read_to_string(common_dir(&self.git_dir).join("config")).ok()?;
-        if config.to_ascii_lowercase().contains("objectformat") {
+        let written = index_time(self.modified)?;
+        // A filter that was at work in the checkout can be gone from them, and
+        // need not have changed the size of a file.
+        let mut files = self.attribute_files();
+        // The folder has a new time when the file in it is removed.
+        files.push(info_dir(&self.git_dir));
+        if last_change(&files).is_some_and(|changed| changed >= written) {
+            return None;
+        }
+        settled_by_clock(root, bytes, written, deadline)?;
+        // Replaced since: these bytes may not be those of that time.
+        if std::fs::metadata(&self.own).and_then(|meta| meta.modified()).ok()? != self.modified {
+            return None;
+        }
+        // Another call may have made it since this one looked for it.
+        if self.copy.is_file() {
+            return Some(());
+        }
+        remove_settled(self.copy.parent()?, crate::state::now_secs());
+        let tmp = name_beside(&self.copy);
+        let made = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.copy));
+        if made.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        made.ok()
+    }
+
+    /// Has git make the copy of the index, which is `bytes`, unless another
+    /// call is at it.
+    fn make(&self, root: &Path, bytes: &[u8], deadline: Instant) -> Option<()> {
+        if !can_have_copy(root, deadline) {
             return None;
         }
         let lock = self.copy.with_file_name(SETTLED_LOCK_FILE);
-        if !take_settled_lock(&lock) {
+        if !take_lock(&lock, SETTLED_TMP_SECS) {
             return None;
         }
         // Another call may have made it since this one looked for it.
         if !self.copy.is_file() {
-            let keep_in = self.copy.parent()?;
-            remove_settled(keep_in, now);
-            let tmp = keep_in.join(format!("{SETTLED_TMP_PREFIX}{now}-{}", std::process::id()));
-            if self.write(root, &bytes, &tmp, deadline).is_none() {
-                let _ = std::fs::remove_file(&tmp);
-                // git's lock on the copy, when it was ended at the deadline.
-                let mut git_lock = tmp.into_os_string();
-                git_lock.push(".lock");
-                let _ = std::fs::remove_file(git_lock);
+            remove_settled(self.copy.parent()?, crate::state::now_secs());
+            let tmp = name_beside(&self.copy);
+            if self.write(root, bytes, &tmp, deadline).is_none() {
+                remove_beside(tmp);
                 return None;
             }
         }
         std::fs::remove_file(&lock).ok()
     }
 
+    /// `git diff` with `args` on the copy, or on the repository's own index when
+    /// git cannot read the copy or there is none any more: an index that is
+    /// gone is an empty one to git, in which every file was deleted.
+    ///
+    /// A diff that finds files with a new time and the old content has git
+    /// read them all once more and write its index again, before it is done: a
+    /// call that has no time for that would have no answer, and nor would the
+    /// next. A lock beside the index keeps git from it. That is for `renew`.
+    /// git gets a second name of the copy, which no other call takes away.
+    fn diff(&self, root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+        let tmp = name_beside(&self.copy);
+        let is_there = self.name_also(&tmp).is_some() && std::fs::write(lock_of(&tmp), "").is_ok();
+        let diff = is_there.then(|| run_on_index(root, args, Some(&tmp), deadline));
+        // An index that is gone is not at fault.
+        let stayed = tmp.is_file();
+        remove_beside(tmp);
+        let Some(diff) = diff.transpose()? else { return run(root, args, deadline) };
+        if diff.ok() && stayed {
+            return Ok(diff);
+        }
+        let own = run(root, args, deadline)?;
+        // Only the copy was at fault.
+        if own.ok() && stayed {
+            give_up(&self.copy);
+        }
+        Ok(own)
+    }
+
+    /// Has git look through the copy again after a diff on it that took `took`,
+    /// if that is long enough for files that were read in vain, and there is
+    /// time to spare for it.
+    fn renew_after(&self, root: &Path, took: Duration, deadline: Instant) {
+        let entries = std::fs::metadata(&self.copy).map_or(0, |meta| meta.len()) / 100;
+        let now = Instant::now();
+        let spare = deadline.saturating_duration_since(now) * 3 / 4;
+        // It takes git two to three times as long as the diff.
+        if took > SHORT_DIFF + Duration::from_micros(entries) && spare > took * 3 {
+            self.renew(root, now + spare);
+        }
+    }
+
+    /// Has git write the copy again with the new times of files that have the
+    /// old content. After one that was of no use, or for which there was no
+    /// time, the next is a minute away.
+    fn renew(&self, root: &Path, deadline: Instant) -> Option<()> {
+        let lock = self.copy.with_file_name(SETTLED_RENEW_FILE);
+        if !take_lock(&lock, SETTLED_TMP_SECS) {
+            return None;
+        }
+        let tmp = name_beside(&self.copy);
+        let renewed = self.name_also(&tmp).and_then(|before| {
+            let time_of = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            let now = file_secs() as u32;
+            run_on_index(root, &["-c", "core.hooksPath=/dev/null", "update-index", "-q", "--refresh"], Some(&tmp), deadline).ok()?;
+            if time_of(&tmp)? == before {
+                return None;
+            }
+            // Settings that changed since `before` may not be those git had,
+            // and another call may have given the copy up.
+            let is_better = !has_new_files(&std::fs::read(&tmp).ok()?, now)? && self.is_current(before) && time_of(&self.copy) == Some(before);
+            if is_better { std::fs::rename(&tmp, &self.copy).ok() } else { Some(()) }
+        });
+        remove_beside(tmp);
+        renewed.and_then(|()| std::fs::remove_file(&lock).ok())
+    }
+
+    /// Gives the copy the name `tmp` as well, or makes `tmp` one like it where
+    /// a file has one name only. With the time it was written.
+    fn name_also(&self, tmp: &Path) -> Option<SystemTime> {
+        if std::fs::hard_link(&self.copy, tmp).is_err() {
+            return self.write_same(tmp);
+        }
+        std::fs::metadata(tmp).and_then(|meta| meta.modified()).ok()
+    }
+
+    fn write_same(&self, tmp: &Path) -> Option<SystemTime> {
+        let mut copy = std::fs::File::open(&self.copy).ok()?;
+        let written = copy.metadata().and_then(|meta| meta.modified()).ok()?;
+        let mut file = std::fs::File::options().write(true).create_new(true).open(tmp).ok()?;
+        std::io::copy(&mut copy, &mut file).ok()?;
+        file.set_modified(written).ok()?;
+        Some(written)
+    }
+
+    /// Has git look through an index of `bytes`, by way of `tmp`, and keeps it
+    /// as the copy, unless that has to wait for the next second.
     fn write(&self, root: &Path, bytes: &[u8], tmp: &Path, deadline: Instant) -> Option<()> {
         let mut file = std::fs::File::options().write(true).create_new(true).open(tmp).ok()?;
         file.write_all(bytes).ok()?;
@@ -1174,33 +1613,80 @@ impl Settled {
         // with a later one it would trust the entries it has to look at.
         file.set_modified(self.modified).ok()?;
         drop(file);
+        let now = file_secs() as u32;
         // A hook of the repository for a written index is not for this one.
-        let args = [
-            "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
-            "update-index", "-q", "--refresh", "--force-write-index",
-        ];
+        let args = ["-c", "core.hooksPath=/dev/null", "update-index", "-q", "--refresh", "--force-write-index"];
         run_on_index(root, &args, Some(tmp), deadline).ok()?;
         // Not written: this git does not know the option, or gave up. The
         // exit code says only whether some file has changed.
         if std::fs::metadata(tmp).and_then(|m| m.modified()).ok()? == self.modified {
             return None;
         }
-        std::fs::rename(tmp, &self.copy).ok()
+        let made = std::fs::read(tmp).ok()?;
+        // Not what git makes of an index that is gone: one without files.
+        if made.get(8..12) != bytes.get(8..12) {
+            return None;
+        }
+        if has_new_files(&made, now)? { std::fs::remove_file(tmp) } else { std::fs::rename(tmp, &self.copy) }.ok()
     }
 }
 
-/// Whether this call is the one to make a copy (`SETTLED_LOCK_FILE`).
-fn take_settled_lock(lock: &Path) -> bool {
+/// Whether `index`, which git began to look through in the second `since`, has
+/// a file that was changed in that second or later. One edited in the rest of
+/// it, with its size kept and its mtime put back, has the same `stat` in what
+/// git compares: with this index git would not read it. And git reads a file
+/// each time that has the second the index was written in.
+fn has_new_files(index: &[u8], since: u32) -> Option<bool> {
+    let until = u32::try_from(crate::state::now_secs()).ok()?;
+    let mut is_new = false;
+    walk_index(index, |entry| {
+        // A time that is still to come does not get old by waiting.
+        is_new |= entry.stat.ctime.0 >= since || (since..=until).contains(&entry.stat.mtime.0);
+        Some(())
+    })?;
+    Some(is_new)
+}
+
+/// A name beside `copy` that no other call uses. Containers that share a state
+/// directory can have the same process ids.
+fn name_beside(copy: &Path) -> PathBuf {
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    let (now, id) = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(), std::process::id());
+    let used = USED.fetch_add(1, Ordering::Relaxed);
+    copy.with_file_name(format!("{SETTLED_TMP_PREFIX}{}-{id}-{}-{used}", now.as_secs(), now.subsec_nanos()))
+}
+
+/// Removes a file of `name_beside`, and the lock on it: that of `diff`, or one
+/// git left when it was ended at the deadline.
+fn remove_beside(tmp: PathBuf) {
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(lock_of(&tmp));
+}
+
+/// The file with which git keeps others from writing `index`.
+fn lock_of(index: &Path) -> PathBuf {
+    let mut lock = index.as_os_str().to_owned();
+    lock.push(".lock");
+    lock.into()
+}
+
+/// Whether this call is the one to do what `lock` stands for. A lock that is
+/// `stale_secs` old was left behind and is taken over.
+pub(crate) fn take_lock(lock: &Path, stale_secs: u64) -> bool {
     let take = || std::fs::File::options().write(true).create_new(true).open(lock).is_ok();
     if take() {
         return true;
     }
-    let left_behind = std::fs::metadata(lock).and_then(|meta| meta.modified()).is_ok_and(|taken| {
+    !is_recent(lock, stale_secs) && std::fs::remove_file(lock).is_ok() && take()
+}
+
+/// Whether there is a `lock` that still counts: one younger than `secs`.
+fn is_recent(lock: &Path, secs: u64) -> bool {
+    std::fs::metadata(lock).and_then(|meta| meta.modified()).is_ok_and(|taken| {
         // A time in the future, after the clock was set back, never gets old.
         let age = SystemTime::now().duration_since(taken).unwrap_or_else(|e| e.duration());
-        age.as_secs() >= SETTLED_TMP_SECS
-    });
-    left_behind && std::fs::remove_file(lock).is_ok() && take()
+        age.as_secs() < secs
+    })
 }
 
 /// Removes the copies of earlier states of the index from `dir`, except the
@@ -1227,51 +1713,90 @@ fn remove_settled(dir: &Path, now: u64) {
     }
 }
 
+/// Removes the old copies in the state directories beside `dir`. There can be
+/// thousands of those, so the diff of a call comes before this, and the rest
+/// is for another call at `deadline`.
+fn remove_unused(dir: &Path, deadline: Instant) {
+    let old = UNIX_EPOCH + Duration::from_secs(crate::state::now_secs().saturating_sub(SETTLED_UNUSED_SECS));
+    let is_id = |name: &std::ffi::OsStr| name.len() == 16 && name.to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_hexdigit()));
+    for state in dir.parent().and_then(|root| std::fs::read_dir(root).ok()).into_iter().flatten().flatten() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        if !is_id(&state.file_name()) || Some(state.file_name().as_os_str()) == dir.file_name() {
+            continue;
+        }
+        for file in std::fs::read_dir(state.path()).into_iter().flatten().flatten() {
+            let is_copy = file.file_name().to_str().is_some_and(|name| name.starts_with(SETTLED_PREFIX));
+            if is_copy && file.metadata().and_then(|meta| meta.modified()).is_ok_and(|made| made < old) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
 /// `git diff` with `args`, on a settled copy of the index where `keep_in` has
-/// one, else on the repository's own. Then this call may make the copy for
-/// those after it, which takes about as long as the diff did. It has its own
-/// diff by then, and gives the copy half of the time it has left, if that looks
-/// enough: a copy costs no call its answer, even one that needs a second diff.
-fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: Instant) -> Result<Output> {
+/// one or the clock is enough to make it, else on the repository's own. Then
+/// this call may have git make the copy for those after it, which takes about
+/// as long as the diff did. It has its own diff by then, and gives the copy
+/// half of the time it has left, if that looks enough: a copy costs no call
+/// its answer, even one that needs a second diff.
+///
+/// With the diff, the copy it was made on.
+fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: Instant) -> Result<(Output, Option<PathBuf>)> {
     let Some(settled) = keep_in.and_then(|dir| Settled::of(root, dir)) else {
-        return run(root, args, deadline);
+        return Ok((run(root, args, deadline)?, None));
     };
-    if settled.copy.is_file() {
-        return diff_on_copy(root, args, &settled.copy, deadline);
+    let half_from = |now: Instant| deadline.saturating_duration_since(now) / 2;
+    let mut in_doubt = None;
+    let has_copy = settled.has_copy() || {
+        let _ = std::fs::remove_file(&settled.copy);
+        in_doubt = settled.in_doubt();
+        let now = Instant::now();
+        in_doubt.as_ref().is_some_and(|bytes| settled.make_by_clock(root, bytes, now + half_from(now)).is_some())
+    };
+    let clean_up = || {
+        let now = Instant::now();
+        settled.copy.parent().map(|dir| remove_unused(dir, now + half_from(now)))
+    };
+    if has_copy {
+        let started = Instant::now();
+        let diff = settled.diff(root, args, deadline)?;
+        // Made by this call.
+        if in_doubt.is_some() {
+            clean_up();
+        } else {
+            settled.renew_after(root, started.elapsed(), deadline);
+        }
+        return Ok((diff, Some(settled.copy)));
     }
     let started = Instant::now();
     let diff = run(root, args, deadline)?;
     let now = Instant::now();
-    let half = deadline.saturating_duration_since(now) / 2;
-    if diff.ok() && half > (now - started) * 6 / 5 {
-        settled.make(root, now + half);
+    if let Some(bytes) = in_doubt.filter(|_| diff.ok() && half_from(now) > (now - started) * 6 / 5) {
+        settled.make(root, &bytes, now + half_from(now)).and_then(|()| clean_up());
     }
-    Ok(diff)
+    Ok((diff, None))
 }
 
-/// `git diff` with `args` on `copy`, or on the repository's own index when git
-/// cannot read the copy or the copy did not stay in place: one that is gone is
-/// an empty index to git, in which every file was deleted.
-fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> Result<Output> {
-    let written = || std::fs::metadata(copy).and_then(|m| m.modified()).ok();
-    let before = written();
-    let diff = run_on_index(root, args, Some(copy), deadline);
-    let stayed = before.is_some() && written() == before;
-    if stayed && !diff.as_ref().is_ok_and(|diff| !diff.ok()) {
-        return diff;
-    }
-    let own = run(root, args, deadline)?;
-    // Only the copy was at fault. Without the lock the next call would make
-    // it again at once, and may fail on it in the same way.
-    if stayed && own.ok() {
-        let _ = std::fs::write(copy.with_file_name(SETTLED_LOCK_FILE), "");
-        let _ = std::fs::remove_file(copy);
-    }
-    Ok(own)
+/// Removes a copy that is of no use. Without the lock the next call would make
+/// it again at once, and may find the same.
+fn give_up(copy: &Path) {
+    let _ = std::fs::write(copy.with_file_name(SETTLED_LOCK_FILE), "");
+    let _ = std::fs::remove_file(copy);
+}
+
+/// Whether git takes attributes from the file `path` of a checkout.
+fn has_attributes(path: &str) -> bool {
+    path.rsplit('/').next() == Some(".gitattributes")
 }
 
 /// Whether `FileChange::lines` of a path will be looked at.
 pub type WantLines<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+
+/// Whether the content of an untracked file decides anything, as its lines
+/// or in its `FileChange::change_hash`.
+pub type WantContent<'a> = &'a (dyn Fn(&str) -> bool + Sync);
 
 /// Session changes: one `git diff -U0 --no-color --no-ext-diff -M <base>`
 /// of the worktree against the session base (committed and uncommitted
@@ -1293,46 +1818,103 @@ pub fn session_changes(
     session_started_at: Option<u64>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    session_changes_with(root, base, session_started_at, &|_| true, None, deadline)
+    session_changes_by(root, base, session_started_at, &|_| true, &|_| true, None, false, deadline)
 }
 
 /// `session_changes` with `FileChange::lines` left empty for every path
 /// `want_lines` is false for: of all a change holds, the lines cost the most.
-/// Hashes and everything else are the same. With `keep_in`, the state
-/// directory, a copy of the index may be kept there (`Settled`).
+/// Hashes and everything else are the same. An untracked file over
+/// `SMALL_UNTRACKED_BYTES` that `want_content` is false for is not read: like
+/// one past the first `MAX_UNTRACKED_READ`, it has `binary` set and a hash of
+/// its size and mtime. Calls whose hashes are compared must therefore want the
+/// same files. With `keep_in`, the state directory, a copy of the index may be
+/// kept there (`Settled`).
+///
+/// In a clone made with `--filter` that has a sparse checkout, a changed file
+/// that is not checked out is told by its object ids: see `NotCheckedOut`,
+/// `ChangeSet::untold_moves`, `ChangeSet::lines_left_out` and `tell_lines`.
 pub fn session_changes_with(
     root: &Path,
     base: &str,
     session_started_at: Option<u64>,
+    want_content: WantContent<'_>,
     want_lines: WantLines<'_>,
     keep_in: Option<&Path>,
+    deadline: Instant,
+) -> Result<ChangeSet> {
+    session_changes_by(root, base, session_started_at, want_content, want_lines, keep_in, true, deadline)
+}
+
+/// `session_changes_with`, where `by_ids` is whether files that are not checked
+/// out may be told by their object ids. A caller that does not ask
+/// `tell_lines` afterwards passes false.
+#[allow(clippy::too_many_arguments)]
+pub fn session_changes_by(
+    root: &Path,
+    base: &str,
+    session_started_at: Option<u64>,
+    want_content: WantContent<'_>,
+    want_lines: WantLines<'_>,
+    keep_in: Option<&Path>,
+    by_ids: bool,
     deadline: Instant,
 ) -> Result<ChangeSet> {
     let base_rev = if base.is_empty() { empty_tree(root) } else { base };
     check_rev(base_rev)?;
     let head_id = head(root, deadline)?.unwrap_or_default();
 
-    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.push(base_rev);
-    args.push("--");
     // Run `git diff` and untracked discovery concurrently (both read-only
     // with `GIT_OPTIONAL_LOCKS=0`, sharing the same `deadline`). Parse the diff
     // output while untracked discovery completes so CPU work overlaps with git IO.
-    let (diff_res, others_res) = std::thread::scope(|s| {
-        let others_handle = s.spawn(|| untracked_files(root, deadline));
-        let parsed_diff = worktree_diff(root, &args, keep_in, deadline).and_then(|diff| {
+    //
+    // `tell` gives the files, `untold_moves` and `lines_left_out`, and the copy
+    // of the index they were told from, if one was used.
+    let tell = |keep_in: Option<&Path>| {
+        let used = std::cell::RefCell::new(None);
+        let diff = |args: &[&str]| {
+            let (diff, copy) = worktree_diff(root, args, keep_in, deadline)?;
+            if copy.is_some() {
+                used.replace(copy);
+            }
+            Ok(diff)
+        };
+        let patch_of = |paths: &[String], moves: bool| {
+            let mut args: Vec<&str> = DIFF_ARGS.to_vec();
+            if !moves {
+                args.push("--no-renames");
+            }
+            args.extend_from_slice(&[base_rev, "--"]);
+            args.extend(paths.iter().map(String::as_str));
+            let diff = diff(&args)?;
             if !diff.ok() {
                 bail!("git diff {base_rev}: exit {:?}", diff.code);
             }
             Ok(parse_diff_impl(&diff.stdout, true, want_lines))
-        });
+        };
+        let told = match by_ids.then(|| NotCheckedOut::of(root, base_rev, &diff, deadline)).flatten() {
+            Some(out) => out.with_patch(&patch_of, want_lines)?,
+            None => (patch_of(&[], true)?, 0, false),
+        };
+        Ok::<_, anyhow::Error>((told, used.into_inner()))
+    };
+    let (diff_res, others_res) = std::thread::scope(|s| {
+        let others_handle = s.spawn(|| untracked_files(root, deadline));
+        let told = tell(keep_in);
         let others_res = others_handle
             .join()
             .map_err(|_| anyhow!("git untracked scan: worker thread panicked"))
             .and_then(|r| r);
-        (parsed_diff, others_res)
+        (told, others_res)
     });
-    let mut files = diff_res?;
+    let ((mut told, copy), others) = (diff_res?, others_res?);
+    // What `has_copy` is for, in the checkout itself. On a copy git reads too
+    // few files to show what other attributes make of them.
+    let is_changed = |f: &FileChange| has_attributes(&f.path) || f.old_path.as_deref().is_some_and(has_attributes);
+    if let Some(copy) = copy.filter(|_| told.0.iter().any(is_changed) || others.iter().any(|path| has_attributes(path))) {
+        give_up(&copy);
+        told = tell(None)?.0;
+    }
+    let (mut files, untold_moves, lines_left_out) = told;
     for f in &mut files {
         if f.status == FileStatus::Deleted {
             continue;
@@ -1346,10 +1928,218 @@ pub fn session_changes_with(
         }
     }
 
-    files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
+    if untold_moves > 0 {
+        mark_moves_from_before(root, &mut files, deadline);
+    }
+
+    files.extend(untracked_changes(root, &others, session_started_at, want_content, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
+    Ok(ChangeSet { base: base.to_owned(), head: head_id, files, untold_moves, lines_left_out })
+}
+
+/// A deleted file is the user's work from before the session (`pre_session`)
+/// when it is the first end of a file that was moved, edited and not committed
+/// then, as the one renamed file would be. For that git compares the worktree
+/// with HEAD, where all these files are here and none has to be fetched.
+/// Without an answer they stay the session's.
+fn mark_moves_from_before(root: &Path, files: &mut [FileChange], deadline: Instant) {
+    let from_before: HashSet<String> =
+        files.iter().filter(|f| f.status == FileStatus::Added && f.pre_session).map(|f| f.path.clone()).collect();
+    if from_before.is_empty() {
+        return;
+    }
+    let args = [&DIFF_ARGS[..], &["--diff-filter=R", "HEAD", "--"]].concat();
+    let Some(diff) = run(root, &args, deadline).ok().filter(Output::ok) else { return };
+    let moved = parse_diff_impl(&diff.stdout, false, &|_| false).into_iter().filter(|f| from_before.contains(&f.path));
+    let gone: HashSet<String> = moved.filter_map(|f| f.old_path).collect();
+    for f in files.iter_mut().filter(|f| f.status == FileStatus::Deleted && gone.contains(&f.path)) {
+        f.pre_session = true;
+    }
+}
+
+/// Gives the files of `changes`, a `ChangeSet` with `lines_left_out` or
+/// `untold_moves`, the lines they have where git may read all files: those
+/// that were left out, and for a file that was moved the changed ones only.
+/// Files that are not checked out may have to be fetched for it. Everything
+/// else in `changes` stays. `changes` has to be all of them: with some left
+/// out git would take another file for the one that was moved.
+pub fn tell_lines(root: &Path, changes: &mut ChangeSet, want_lines: WantLines<'_>, deadline: Instant) -> Result<()> {
+    let base_rev = if changes.base.is_empty() { empty_tree(root) } else { &changes.base };
+    check_rev(base_rev)?;
+    let (mut ends, mut others) = (Vec::new(), Vec::new());
+    for f in &changes.files {
+        let of = match f.status {
+            FileStatus::Untracked => continue,
+            // Moved as it is: no other file can be the other end.
+            FileStatus::Modified | FileStatus::Renamed => &mut others,
+            FileStatus::Added | FileStatus::Deleted => &mut ends,
+        };
+        of.extend([Some(&f.path), f.old_path.as_ref()].into_iter().flatten().cloned());
+    }
+    let specs = if changes.lines_left_out { None } else { pathspecs(&ends, &others) }.unwrap_or_default();
+    // A sparse index is read as a full one: see `NotCheckedOut::specs`.
+    let mut args = vec!["-c", "index.sparse=false"];
+    args.extend_from_slice(&DIFF_ARGS);
+    args.extend_from_slice(&[base_rev, "--"]);
+    args.extend(specs.iter().map(String::as_str));
+    let diff = run(root, &args, deadline)?;
+    if !diff.ok() {
+        bail!("git diff {base_rev}: exit {:?}", diff.code);
+    }
+    let mut lines: std::collections::BTreeMap<String, Vec<ChangedLine>> =
+        parse_diff_impl(&diff.stdout, false, want_lines).into_iter().map(|f| (f.path, f.lines)).collect();
+    for f in changes.files.iter_mut().filter(|f| matches!(f.status, FileStatus::Added | FileStatus::Modified)) {
+        if let Some(lines) = lines.remove(&f.path) {
+            f.lines = lines;
+        }
+    }
+    changes.lines_left_out = false;
+    Ok(())
+}
+
+/// The patch of the files that pathspecs name, or of everything without one,
+/// and whether files that were moved and edited are told as such in it.
+type PatchOf<'a> = &'a dyn Fn(&[String], bool) -> Result<Vec<FileChange>>;
+
+/// The changed files of a session that are told by their object ids, in a
+/// clone made with `--filter` that has a sparse checkout: those that are not
+/// checked out, and all deleted ones. After a pull the first are what changed
+/// upstream outside of the checkout, and git has the contents of neither side:
+/// a patch of them makes it fetch, in a hook that has a few hundred
+/// milliseconds. So the patch is of the other files only, and the
+/// `change_hash` of these is of their two object ids.
+///
+/// Which files these are and what they hash to depends neither on the lines
+/// the caller wants, nor on what git has fetched so far, nor on the other
+/// changes or the version of git: a test run and the Stop after it have to see
+/// the same change. Every other file has the hash of its patch, which is the
+/// same before and after a commit.
+///
+/// git pairs the two ends of a file that was moved as it is by their object
+/// ids, here as in a patch. For one that was edited too it reads all files that
+/// may be an end, and takes the pair that is most alike. So either it can read
+/// all of them, or no such pair is made (`ChangeSet::untold_moves`): with some
+/// left out it would take the wrong one.
+struct NotCheckedOut {
+    /// The files told by their object ids, and all that were moved as they
+    /// are, with their `change_hash`.
+    files: Vec<RawChange>,
+    /// The paths of all other changed files.
+    others: HashSet<String>,
+    /// Pathspecs for the patch of `others`: empty for a patch of everything,
+    /// where they are too many to name. None is of a file that is not checked
+    /// out: with a sparse index, `git diff` finds nothing for a path in a
+    /// directory that is one entry.
+    specs: Vec<String>,
+    /// At most how many files were moved and edited, when the patch may not
+    /// say so: `ChangeSet::untold_moves`.
+    untold_moves: usize,
+}
+
+impl NotCheckedOut {
+    /// `None` when only a patch of everything will do: in any other clone, and
+    /// when `git diff --raw` lists something `parse_raw_diff` does not know.
+    fn of(root: &Path, base_rev: &str, diff: &dyn Fn(&[&str]) -> Result<Output>, deadline: Instant) -> Option<NotCheckedOut> {
+        if !has_sparse_checkout(root) || !is_partial_clone(root) {
+            return None;
+        }
+        // With 100% git opens no file to find a move, except a changed one of
+        // the worktree. It pairs the same files as with a lower share, which
+        // looks for others only after these.
+        let args = [&RAW_ARGS[..], &["-M100%", base_rev, "--"]].concat();
+        let listed = diff(&args).ok().filter(Output::ok)?;
+        // Changed in the worktree, a file has an id of zeros here. One that is
+        // not checked out has the id in the index.
+        let is_out = |raw: &RawChange| raw.new.bytes().any(|b| b != b'0') && is_absent(&root.join(&raw.file.path));
+
+        let (mut files, mut others) = (Vec::new(), HashSet::new());
+        let (mut deleted, mut added, mut added_outside) = (Vec::new(), 0, false);
+        for mut raw in parse_raw_diff(&listed.stdout)? {
+            let (status, out) = (raw.file.status, is_out(&raw));
+            match status {
+                FileStatus::Deleted => deleted.push(raw.file.path.clone()),
+                FileStatus::Added => {
+                    added += 1;
+                    added_outside |= out;
+                }
+                _ => {}
+            }
+            if out || status == FileStatus::Deleted {
+                raw.file.change_hash = raw.hash_of_ids();
+            } else if status == FileStatus::Renamed {
+                raw.file.change_hash = hash_of_a_plain_move(&raw.file);
+            } else {
+                others.insert(raw.file.path);
+                continue;
+            }
+            files.push(raw);
+        }
+
+        let mut untold_moves = deleted.len().min(added);
+        let mut named: Vec<String> = others.iter().cloned().collect();
+        if untold_moves > 0 && !added_outside && are_checked_out(root, &deleted, deadline) {
+            untold_moves = 0;
+            named.append(&mut deleted);
+        }
+        let ends = |raw: &RawChange| [Some(raw.file.path.clone()), raw.file.old_path.clone()];
+        let named_already: HashSet<&str> = named.iter().map(String::as_str).collect();
+        let not: Vec<String> = files.iter().flat_map(ends).flatten().filter(|path| !named_already.contains(path.as_str())).collect();
+        let specs = pathspecs(&named, &not).unwrap_or_default();
+        Some(NotCheckedOut { files, others, specs, untold_moves })
+    }
+
+    /// These files and those of the patch of the others, with the
+    /// `untold_moves` and the `lines_left_out` among them.
+    fn with_patch(self, patch_of: PatchOf<'_>, want_lines: WantLines<'_>) -> Result<(Vec<FileChange>, usize, bool)> {
+        let lines_left_out = self.files.iter().any(|raw| raw.has_new_content() && want_lines(&raw.file.path));
+        let mut files: std::collections::BTreeMap<String, FileChange> =
+            self.files.into_iter().map(|raw| (raw.file.path.clone(), raw.file)).collect();
+        let mut patched = Vec::new();
+        if !self.others.is_empty() {
+            patched = patch_of(&self.specs, self.untold_moves == 0)?;
+        }
+        patched.retain(|file| self.others.contains(&file.path));
+        for old in patched.iter().filter_map(|file| file.old_path.as_ref()) {
+            // Moved and edited: its old path is no deleted file.
+            files.remove(old);
+        }
+        patched.extend(files.into_values());
+        Ok((patched, self.untold_moves, lines_left_out))
+    }
+}
+
+/// True when there is nothing at `path`; false when that cannot be told.
+fn is_absent(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    std::fs::symlink_metadata(path).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+}
+
+/// Whether the sparse checkout has all of `paths`. False when git cannot say:
+/// `check-rules` came with git 2.41.
+fn are_checked_out(root: &Path, paths: &[String], deadline: Instant) -> bool {
+    let input = paths.iter().flat_map(|path| [path.as_bytes(), b"\0"].concat()).collect();
+    let Ok(inside) = run_with_stdin(root, &["sparse-checkout", "check-rules", "-z"], input, deadline) else { return false };
+    let inside: HashSet<&[u8]> = inside.stdout.split(|b| *b == 0).collect();
+    paths.iter().all(|path| inside.contains(path.as_bytes()))
+}
+
+/// Pathspecs that match all of `paths` and none of `not`, each the highest
+/// directory for which that holds: git holds every changed file against every
+/// name. `None` when there is no such name, or that is too much to name.
+fn pathspecs(paths: &[String], not: &[String]) -> Option<Vec<String>> {
+    // `a`, `a/b` and `a/b/c` of `a/b/c`.
+    fn upwards(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(i, _)| i).chain([path.len()]).map(|end| &path[..end])
+    }
+    let not: HashSet<&str> = not.iter().flat_map(|path| upwards(path)).collect();
+    let mut names = std::collections::BTreeSet::new();
+    for path in paths {
+        names.insert(upwards(path).find(|name| !not.contains(name))?);
+    }
+    let specs: Vec<String> = names.iter().map(|name| format!(":(top,literal){name}")).collect();
+    let bytes: usize = specs.iter().map(|spec| spec.len() + 1).sum();
+    (specs.len() <= MAX_NAMED_FILES && bytes <= MAX_PATHSPEC_BYTES).then_some(specs)
 }
 
 /// CI changes: `git diff -U0 -M <base> <head>` (no worktree, no untracked
@@ -1359,7 +2149,7 @@ pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifa
     check_rev(base)?;
     check_rev(head)?;
     let files = changes_for(root, &[base, head], rules, deadline)?;
-    Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files })
+    Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files, ..ChangeSet::default() })
 }
 
 /// Staged changes: `git diff --cached -U0 -M` (index against HEAD, or against
@@ -1369,7 +2159,7 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
     let head_id = head(root, deadline)?.unwrap_or_default();
     let sides: &[&str] = if head_id.is_empty() { &["--cached", empty_tree(root)] } else { &["--cached"] };
     let files = changes_for(root, sides, rules, deadline)?;
-    Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
+    Ok(ChangeSet { base: head_id.clone(), head: head_id, files, ..ChangeSet::default() })
 }
 
 /// The files changed between `sides` (the arguments of `git diff` that name
@@ -1379,64 +2169,96 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
 /// be without them, and no file has a `change_hash`.
 fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Result<Vec<FileChange>> {
     let mut files = match changes_read_by(root, sides, rules, deadline) {
-        Some(files) => files,
+        Some(files) => files?,
         None => diff_files(root, sides, &[], deadline)?,
     };
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
-/// `git diff -U0 -M <sides> -- <paths>`, without hashes.
+/// The files `print_files` prints, without hashes.
 fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
-    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.extend_from_slice(sides);
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    let diff = run(root, &args, deadline)?;
+    let diff = print_files(root, sides, paths, deadline)?;
     if !diff.ok() {
         bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
     }
     Ok(parse_diff_without_hash(&diff.stdout))
 }
 
+/// `git diff -U0 -M <sides> -- <paths>`. No rule reads the lines of a deleted
+/// file, so git does not print them, and does not say whether it was `binary`.
+fn print_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Output> {
+    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
+    args.push("--irreversible-delete");
+    args.extend_from_slice(sides);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    run(root, &args, deadline)
+}
+
 /// `changes_for` with a patch of only the files a line rule reads. The
-/// others are listed from `git diff --raw`, which opens no file. `None` when
-/// one patch of everything is needed or is as cheap: every file is read, or
-/// too many to name on a command line; `-M` could pair an added file with a
-/// deleted one, which takes both; a submodule or a file that became a link,
-/// which a patch prints in its own way; and anything unexpected.
-fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Vec<FileChange>> {
+/// others are listed from `git diff --raw`, which opens no file. In a change
+/// with both added and deleted files the patch has all of these too: `-M`
+/// pairs them, and given all of them it finds the pairs it finds in a patch
+/// of everything, as a modified file is never one of a pair. `None` when one
+/// patch of everything is needed or is as cheap: every file is wanted, or it
+/// takes too many names to tell git which are; a submodule or a file that
+/// became a link, which a patch prints in its own way; and anything unexpected.
+/// An error when git printed too much or had no time left, as a patch of
+/// everything is no smaller.
+fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Result<Vec<FileChange>>> {
     if rules.reads_every_file() {
         return None;
     }
-    let mut args = vec!["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"];
+    let mut args = RAW_ARGS.to_vec();
     args.extend_from_slice(sides);
     args.push("--");
     let listed = run(root, &args, deadline).ok().filter(Output::ok)?;
     let mut files = parse_raw_diff(&listed.stdout)?;
-    let has = |status| files.iter().any(|(f, _)| f.status == status);
-    if has(FileStatus::Added) && has(FileStatus::Deleted) {
+    if files.iter().any(|raw| raw.only_in_patch) {
         return None;
     }
+    let has = |status| files.iter().any(|raw| raw.file.status == status);
+    let pairs = has(FileStatus::Added) && has(FileStatus::Deleted);
 
     let mut asked = std::collections::BTreeMap::new();
-    let mut specs = Vec::new();
-    let mut bytes = 0;
-    for (i, (file, new_content)) in files.iter().enumerate() {
-        if *new_content && rules.reads_lines_of(&file.path) {
-            let spec = format!(":(top,literal){}", file.path);
-            bytes += spec.len() + 1;
-            specs.push(spec);
+    let mut rest = Vec::new();
+    for (i, raw) in files.iter().enumerate() {
+        let file = &raw.file;
+        let in_pairs = pairs && file.status != FileStatus::Modified;
+        if in_pairs || (raw.has_new_content() && rules.reads_lines_of(&file.path)) {
             asked.insert(file.path.clone(), i);
+        } else {
+            rest.push(file.path.as_str());
         }
     }
-    if specs.len() > MAX_NAMED_FILES || bytes > MAX_PATHSPEC_BYTES || specs.len() == files.len() {
+    if rest.is_empty() {
         return None;
     }
-    if !specs.is_empty() {
-        for file in diff_files(root, sides, &specs, deadline).ok()? {
-            let (listed, _) = &mut files[asked.remove(&file.path)?];
-            if listed.status != file.status {
+    // Files that are the old side of a pair, and so not changes of their own.
+    let mut moved = std::collections::BTreeSet::new();
+    if !asked.is_empty() {
+        // Without a pair the size of the repository does not count: one patch
+        // of everything can be more than git may print.
+        let most = if pairs { most_names(root) } else { MAX_NAMED_FILES };
+        let specs = fewest_pathspecs(&asked, &rest, most)?;
+        let patch = match print_files(root, sides, &specs, deadline) {
+            Ok(patch) if patch.ok() => patch,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        for file in parse_diff_without_hash(&patch.stdout) {
+            let mut listed_as = file.status;
+            if let Some(old) = &file.old_path {
+                listed_as = FileStatus::Added;
+                let from = asked.remove(old)?;
+                if files[from].file.status != FileStatus::Deleted {
+                    return None;
+                }
+                moved.insert(from);
+            }
+            let listed = &mut files[asked.remove(&file.path)?].file;
+            if listed.status != listed_as {
                 return None;
             }
             *listed = file;
@@ -1446,45 +2268,104 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
             return None;
         }
     }
-    Some(files.into_iter().map(|(file, _)| file).collect())
+    Some(Ok(files.into_iter().enumerate().filter(|(i, _)| !moved.contains(i)).map(|(_, raw)| raw.file).collect()))
 }
 
-/// Parses `git diff --raw -z --no-abbrev --no-renames` into files without
-/// lines, each with whether it has content the old side has not (false for
-/// a deleted file and for a change of mode alone). `None` for a status other
-/// than added, modified and deleted, for a submodule, for a path that is not
-/// UTF-8, and for output of another form.
-fn parse_raw_diff(raw: &[u8]) -> Option<Vec<(FileChange, bool)>> {
+/// What tells git to print the files of `asked` and not those of `rest`: the
+/// names of the ones or of the others, whichever are fewer. A few of `asked`
+/// are always named, as git then opens only their folders. `None` when there
+/// are more than `most` or they are too long for a command line.
+fn fewest_pathspecs(asked: &std::collections::BTreeMap<String, usize>, rest: &[&str], most: usize) -> Option<Vec<String>> {
+    let named = asked.keys().map(|path| format!(":(top,literal){path}")).collect::<Vec<_>>();
+    let others = rest.iter().map(|path| format!(":(top,exclude,literal){path}"));
+    let without = std::iter::once(":(top)".to_owned()).chain(others).collect::<Vec<_>>();
+    let fits = |specs: &Vec<String>| specs.len() <= most && specs.iter().map(|s| s.len() + 1).sum::<usize>() <= MAX_PATHSPEC_BYTES;
+    [named, without].into_iter().filter(fits).min_by_key(|specs| specs.len().max(FEW_NAMES))
+}
+
+/// How many names git is given in this repository, from the size of its index:
+/// see `NAMES_TIMES_INDEX_BYTES`.
+fn most_names(root: &Path) -> usize {
+    let index = git_dir(root).and_then(|dir| std::fs::metadata(dir.join("index")).ok()).map_or(0, |meta| meta.len());
+    usize::try_from(NAMES_TIMES_INDEX_BYTES / index.max(1)).unwrap_or(MAX_NAMED_FILES).clamp(FEW_NAMES, MAX_NAMED_FILES)
+}
+
+/// A file of `git diff --raw`, without lines and hash.
+struct RawChange {
+    file: FileChange,
+    /// The object ids of the two sides, as git gave them.
+    old: String,
+    new: String,
+    /// A patch prints it in its own way: a submodule, a file that became a
+    /// link or was one, and one with a conflict. `status` does not say which.
+    only_in_patch: bool,
+}
+
+impl RawChange {
+    /// Whether it has content the old side has not: false for a deleted file,
+    /// for a change of mode alone and for a file that was moved as it is. All
+    /// lines are new of a file that became a link.
+    fn has_new_content(&self) -> bool {
+        !matches!(self.file.status, FileStatus::Deleted | FileStatus::Renamed) && (self.old != self.new || self.only_in_patch)
+    }
+
+    /// A `change_hash` of its two object ids.
+    fn hash_of_ids(&self) -> String {
+        hex(&Sha256::digest(format!("objects\0{}\0{}\n", self.old, self.new)))
+    }
+}
+
+/// The `change_hash` that the patch of a file that was moved as it is has.
+fn hash_of_a_plain_move(file: &FileChange) -> String {
+    let section = Section { status: file.status, old_path: file.old_path.clone(), ..Section::new(Some(file.path.clone()), true) };
+    section.finish().map(|file| file.change_hash).unwrap_or_default()
+}
+
+/// Parses the output of `RAW_ARGS`, and of the same with `-M100%`. `None` for
+/// a status git does not document, for a path that is not UTF-8, and for
+/// output of another form.
+fn parse_raw_diff(raw: &[u8]) -> Option<Vec<RawChange>> {
     const SUBMODULE: &str = "160000";
     let mut files = Vec::new();
-    // `:<old mode> SP <new mode> SP <old object> SP <new object> SP <status> NUL <path> NUL`
+    // `:<old mode> SP <new mode> SP <old object> SP <new object> SP <status> NUL <path> NUL`,
+    // and with the status `R100` the old path before the new one.
     let mut rest = raw;
     while !rest.is_empty() {
         let mut fields = rest.splitn(3, |b| *b == 0);
-        let (meta, path) = (fields.next()?, fields.next()?);
+        let (meta, mut path) = (fields.next()?, fields.next()?);
         rest = fields.next()?;
         let mut meta = std::str::from_utf8(meta).ok()?.strip_prefix(':')?.split(' ');
         let (old_mode, new_mode) = (meta.next()?, meta.next()?);
         let (old, new) = (meta.next()?, meta.next()?);
-        let status = match meta.next()? {
+        let letter = meta.next()?;
+        let status = match letter {
             "A" => FileStatus::Added,
-            "M" => FileStatus::Modified,
+            "M" | "T" | "U" => FileStatus::Modified,
             "D" => FileStatus::Deleted,
+            "R100" => FileStatus::Renamed,
             _ => return None,
         };
-        if meta.next().is_some() || old_mode == SUBMODULE || new_mode == SUBMODULE || !is_hex_id(old) || !is_hex_id(new) {
+        if meta.next().is_some() || !is_hex_id(old) || !is_hex_id(new) {
             return None;
         }
+        let only_in_patch = matches!(letter, "T" | "U") || old_mode == SUBMODULE || new_mode == SUBMODULE;
+        let read = |path| std::str::from_utf8(path).ok().filter(|p| !p.is_empty()).map(str::to_owned);
+        let mut old_path = None;
+        if status == FileStatus::Renamed {
+            old_path = Some(read(path)?);
+            let mut fields = rest.splitn(2, |b| *b == 0);
+            (path, rest) = (fields.next()?, fields.next()?);
+        }
         let file = FileChange {
-            path: std::str::from_utf8(path).ok().filter(|p| !p.is_empty())?.to_owned(),
+            path: read(path)?,
             status,
-            old_path: None,
+            old_path,
             lines: Vec::new(),
             change_hash: String::new(),
             pre_session: false,
             binary: false,
         };
-        files.push((file, status != FileStatus::Deleted && old != new));
+        files.push(RawChange { file, old: old.to_owned(), new: new.to_owned(), only_in_patch });
     }
     Some(files)
 }
@@ -1926,6 +2807,7 @@ fn patches_log(
         "-p",
         "-U0",
         "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -2047,6 +2929,7 @@ fn commit_log_batch(
         "-p",
         "-U0",
         "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -2188,10 +3071,15 @@ fn read_cat_file_answer(out: &mut impl BufRead, oid: &str, max: u64) -> Option<B
 /// How many bytes of paths one git child is given as arguments: a command
 /// line on Windows holds 32,767 characters.
 const MAX_PATHSPEC_BYTES: usize = 24 * 1024;
-/// How many files `changes_read_by` names to `git diff`, which holds every
-/// changed file against every name: 300 names cost it about 1 ms more, 1,000
-/// more than 10 ms.
+/// How many names `changes_read_by` gives `git diff` at most.
 const MAX_NAMED_FILES: usize = 300;
+/// The most names times the size of the index in a change with a possible
+/// pair. Git holds every file of the index, or of each folder with a change,
+/// against every name: 290 names cost it 0.2 to 0.5 s in a repository of
+/// 60,000 files. Up to this product they cost it about 10 ms at most.
+const NAMES_TIMES_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+/// So few names cost little next to what git does in any repository.
+const FEW_NAMES: usize = 8;
 
 /// True for a clone made with `--filter`: git fetches what it does not have
 /// when a command asks for it.
@@ -2517,8 +3405,9 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
     let mut cur: Option<Section> = None;
     // Lines still expected in the current hunk, and the next new-side line.
     let (mut rem_old, mut rem_new, mut new_line) = (0u32, 0u32, 0u32);
-    // Whether the lines of the current hunk are kept.
-    let mut keep = true;
+    // Whether the lines of the current file are kept: asked at its first hunk,
+    // when its path is known, and once, as a file may have thousands of them.
+    let mut keep: Option<bool> = None;
 
     let body = diff.strip_suffix(b"\n").unwrap_or(diff);
     for line in text_lines(body) {
@@ -2531,7 +3420,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                     }
                     Some(b'+') if rem_new > 0 => {
                         rem_new -= 1;
-                        if keep {
+                        if keep == Some(true) {
                             sec.lines.push(ChangedLine { line: new_line, text: cut_line(&line[1..]) });
                         }
                         new_line += 1;
@@ -2558,6 +3447,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                 out.push(done);
             }
             cur = Some(Section::new(header_path(rest), compute_hash));
+            keep = None;
             continue;
         }
         let Some(sec) = cur.as_mut() else { continue };
@@ -2574,7 +3464,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                 rem_old = b;
                 rem_new = d;
                 new_line = c;
-                keep = sec.path.as_deref().is_none_or(want_lines);
+                keep.get_or_insert_with(|| sec.path.as_deref().is_none_or(want_lines));
             }
         } else if let Some(rest) = line.strip_prefix(b"--- ") {
             match side_path(rest) {
@@ -2628,6 +3518,28 @@ mod tests {
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn a_file_is_asked_about_once_however_many_hunks_it_has() {
+        let mut diff = String::new();
+        for name in ["a.csv", "b.rs", "c.csv"] {
+            diff.push_str(&format!("diff --git a/{name} b/{name}\nindex 1..2 100644\n--- a/{name}\n+++ b/{name}\n"));
+            for line in [1, 3, 5] {
+                diff.push_str(&format!("@@ -{line} +{line} @@\n-old\n+new\n"));
+            }
+        }
+        let asked = std::sync::Mutex::new(Vec::new());
+        let files = parse_diff_impl(diff.as_bytes(), true, &|path| {
+            asked.lock().unwrap().push(path.to_owned());
+            path.ends_with(".rs")
+        });
+        assert_eq!(asked.into_inner().unwrap(), ["a.csv", "b.rs", "c.csv"]);
+        let lines: Vec<Vec<u32>> = files.iter().map(|f| f.lines.iter().map(|l| l.line).collect()).collect();
+        assert_eq!(lines, [vec![], vec![1, 3, 5], vec![]]);
+        // The hashes are of all lines either way.
+        let hashes = |files: &[FileChange]| files.iter().map(|f| f.change_hash.clone()).collect::<Vec<_>>();
+        assert_eq!(hashes(&files), hashes(&parse_diff(diff.as_bytes())));
     }
 
     #[test]
@@ -2714,9 +3626,9 @@ index 587be6b..0000000
 -x
 ";
 
-    /// A repository of 40 files of 45 KB whose index was written in the same
-    /// second as they were, some time ago. The names make the index large
-    /// enough, and are no longer: on Windows a whole path has 260 characters.
+    /// A repository of 40 files of 45 KB whose index has the mtime of all of
+    /// them, some time ago. The names make the index large enough, and are no
+    /// longer: on Windows a whole path has 260 characters.
     fn unsettled_repo(name: &str) -> (PathBuf, PathBuf, std::time::SystemTime) {
         let dir = repo(name);
         for i in 0..40 {
@@ -2730,6 +3642,8 @@ index 587be6b..0000000
         }
         git(&dir, &["update-index", "-q", "--refresh"]);
         touch(&dir.join(".git/index"), then);
+        // No copy is kept in the second the files were changed in.
+        next_second();
         let keep_in = temp_dir(&format!("{name}-state"));
         (dir, keep_in, then)
     }
@@ -2745,6 +3659,8 @@ index 587be6b..0000000
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> =
             std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        // Whether a call renews the copy depends on how fast the machine is.
+        names.retain(|name| name != SETTLED_RENEW_FILE);
         names.sort();
         names
     }
@@ -2777,7 +3693,7 @@ index 587be6b..0000000
         let before = std::fs::read(&own).unwrap();
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
         assert_eq!(plain.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file(3), "new.txt".to_owned()]);
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         assert_eq!(kept(), plain);
         let copy = format!("git-index-{}-{}", then.duration_since(UNIX_EPOCH).unwrap().as_nanos(), before.len());
         // Of the older copies the last one stays: a call may be reading it.
@@ -2815,7 +3731,7 @@ index 587be6b..0000000
         let (dir, keep_in, _) = unsettled_repo("git-settled-many");
         write(&dir, "new.txt", "n\n");
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         // Another call is at it.
         let lock = keep_in.join(SETTLED_LOCK_FILE);
         std::fs::write(&lock, "").unwrap();
@@ -2853,14 +3769,23 @@ index 587be6b..0000000
         let copy = keep_in.join("git-index-1-2");
         let on_nothing = run_on_index(&dir, &args, Some(&copy), far()).unwrap();
         assert!(on_nothing.ok() && parse_diff(&on_nothing.stdout).len() == 40);
-        assert_eq!(diff_on_copy(&dir, &args, &copy, far()).unwrap().stdout, own.stdout);
+        let settled = Settled { copy: copy.clone(), ..Settled::of(&dir, &keep_in).unwrap() };
+        assert_eq!(settled.diff(&dir, &args, far()).unwrap().stdout, own.stdout);
         assert_eq!(names_in(&keep_in), Vec::<String>::new());
 
         // The base is what git cannot read, not the copy: that one stays.
         std::fs::copy(dir.join(".git/index"), &copy).unwrap();
+        // Where a file cannot have two names. With another time git would
+        // trust files that it has to read.
+        let (time_of, tmp) = (|path: &Path| std::fs::metadata(path).unwrap().modified().unwrap(), keep_in.join("tmp"));
+        touch(&copy, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        assert_eq!(settled.write_same(&tmp), Some(time_of(&copy)));
+        assert!(time_of(&tmp) == time_of(&copy) && std::fs::read(&tmp).unwrap() == std::fs::read(&copy).unwrap());
+        assert_eq!(settled.write_same(&tmp), None, "there already");
+        std::fs::remove_file(&tmp).unwrap();
         let mut args = DIFF_ARGS.to_vec();
         args.extend(["1234567890123456789012345678901234567890", "--"]);
-        assert!(!diff_on_copy(&dir, &args, &copy, far()).unwrap().ok());
+        assert!(!settled.diff(&dir, &args, far()).unwrap().ok());
         assert_eq!(names_in(&keep_in), ["git-index-1-2"]);
     }
 
@@ -2883,7 +3808,7 @@ index 587be6b..0000000
         assert_eq!(unsettled_bytes(&std::fs::read(&own).unwrap(), written), None);
         git(&dir, &["update-index", "--no-split-index"]);
 
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         // Written this second: it may change again without a new time.
         touch(&own, std::time::SystemTime::now() + Duration::from_secs(5));
         kept();
@@ -2892,6 +3817,535 @@ index 587be6b..0000000
         kept();
         let names = names_in(&keep_in);
         assert!(names.len() == 1 && names[0].starts_with(SETTLED_PREFIX), "{names:?}");
+    }
+
+    /// Files whose `stat` would hide a later edit of the same size that has the
+    /// old mtime: those with a change this second, and all of them where git
+    /// is told to leave out the ctime.
+    #[test]
+    fn a_copy_that_could_hide_an_edit_is_not_kept() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-new");
+        for setting in ["core.trustctime", "core.checkStat"] {
+            git(&dir, &["config", setting, if setting == "core.checkStat" { "minimal" } else { "false" }]);
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            assert_eq!(names_in(&keep_in), Vec::<String>::new(), "{setting}");
+            git(&dir, &["config", "--unset", setting]);
+        }
+        // Where the time of change is that of creation, this is not seen.
+        if cfg!(unix) {
+            // The rest of a second is time enough, but for a busy machine.
+            next_second();
+            let started = file_secs();
+            touch(&dir.join(long_name(1)), then);
+            git(&dir, &["update-index", "-q", "--refresh"]);
+            touch(&dir.join(".git/index"), then);
+            kept(&dir, &keep_in);
+            assert!(names_in(&keep_in).is_empty() || file_secs() > started);
+            next_second();
+        }
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        assert_eq!(names_in(&keep_in).len(), 1);
+    }
+
+    /// Files with CRLF, which git shows as changed when it reads them under
+    /// attributes that came later. On a copy it would not read them.
+    #[test]
+    fn a_copy_is_not_used_after_the_attributes_changed() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-attributes");
+        for i in 0..40 {
+            write(&dir, &format!("sub/{}", long_name(i)), &format!("line {i}\r\n").repeat(6_000));
+        }
+        write(&dir, "sub/.gitattributes", "*.md text\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "sub"]);
+        for i in 0..40 {
+            touch(&dir.join("sub").join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+        let copies = || names_in(&keep_in).into_iter().filter(|name| name.starts_with(SETTLED_PREFIX)).count();
+        for (file, text, expected) in [
+            (".gitattributes", "*.txt text\n", 41),
+            ("sub/.gitattributes", "*.txt text\n", 41),
+            (".git/info/attributes", "*.txt text\n", 40),
+            (".git/config", "[core]\nautocrlf = false\n", 0),
+        ] {
+            let _ = std::fs::remove_file(keep_in.join(SETTLED_LOCK_FILE));
+            assert!(kept(&dir, &keep_in).files.is_empty(), "{file}");
+            // With the one from before, under other attributes, that stays a while.
+            assert!((1..=2).contains(&copies()), "{file}");
+            let path = dir.join(file);
+            let before = std::fs::read(&path).ok();
+            std::fs::write(&path, [before.clone().unwrap_or_default().as_slice(), text.as_bytes()].concat()).unwrap();
+            for _ in 0..2 {
+                let changes = kept(&dir, &keep_in);
+                assert_eq!(changes, session_changes(&dir, "HEAD", None, far()).unwrap(), "{file}");
+                assert_eq!(changes.files.len(), expected, "{file}");
+            }
+            match before {
+                Some(before) => std::fs::write(&path, before).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            git(&dir, &["update-index", "-q", "--refresh"]);
+            touch(&dir.join(".git/index"), then);
+            next_second();
+        }
+    }
+
+    /// There git is asked for a list and then for a patch, both on the copy.
+    #[test]
+    fn a_copy_gives_the_same_changes_in_a_sparse_partial_clone() {
+        let (origin, _, then) = unsettled_repo("git-settled-sparse-origin");
+        for i in 0..40 {
+            write(&origin, &format!("src/{}", long_name(i)), &format!("line {i}\r\n").repeat(6_000));
+        }
+        write(&origin, "docs/a.md", "one\n");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "sub"]);
+        let base = head(&origin, far()).unwrap().unwrap();
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", paths::for_git(&origin).display()).replace('\\', "/");
+        let (dir, keep_in) = (temp_dir("git-settled-sparse"), temp_dir("git-settled-sparse-state"));
+        git(&dir, &["clone", "-q", "--filter=blob:none", "--sparse", &url, "."]);
+        git(&dir, &["sparse-checkout", "set", "src"]);
+        write(&origin, "docs/a.md", "two\n");
+        git(&origin, &["commit", "-qam", "upstream"]);
+        git(&dir, &["pull", "-q", "--ff-only"]);
+        for i in 0..40 {
+            touch(&dir.join("src").join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+
+        let told = |keep_in| {
+            let changes = session_changes_with(&dir, &base, None, &|_| true, &|_| false, keep_in, far()).unwrap();
+            (changes.files.len(), changes)
+        };
+        for expected in [1, 1, 2, 42] {
+            if expected == 2 {
+                std::fs::write(dir.join("src").join(long_name(7)), "by the agent\n").unwrap();
+            }
+            if expected == 42 {
+                write(&dir, ".gitattributes", "*.txt text\n");
+            }
+            let changes = told(Some(&keep_in));
+            assert_eq!(changes, told(None));
+            assert_eq!(changes.0, expected, "{changes:?}");
+            let copies = names_in(&keep_in).iter().filter(|name| *name != SETTLED_LOCK_FILE).count();
+            assert_eq!(copies, usize::from(expected != 42), "{:?}", names_in(&keep_in));
+        }
+        for dir in [origin, dir, keep_in] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The attributes of the repository are removed, which leaves no time but
+    /// that of their folder. git writes in that folder as well, and that alone
+    /// is no reason to make the copy again.
+    #[test]
+    fn a_copy_stays_when_only_git_writes_beside_the_attributes() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-info");
+        let attributes = dir.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        std::fs::write(&attributes, "*.txt -text\n").unwrap();
+        write(&dir, ".gitattributes", "*.txt text\n");
+        for i in 0..40 {
+            write(&dir, &long_name(i), &format!("line {i}\r\n").repeat(6_000));
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "crlf"]);
+        for i in 0..40 {
+            touch(&dir.join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        let copy = keep_in.join(&names_in(&keep_in)[0]);
+        let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+        let first = made();
+        next_second();
+        git(&dir, &["update-server-info"]);
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        assert_eq!((names_in(&keep_in).len(), made()), (1, first));
+
+        std::fs::remove_file(&attributes).unwrap();
+        for _ in 0..2 {
+            let changes = kept(&dir, &keep_in);
+            assert_eq!(changes, session_changes(&dir, "HEAD", None, far()).unwrap());
+            assert_eq!(changes.files.len(), 40);
+        }
+    }
+
+    /// Tests and sandboxes name `/dev/null` as the global configuration, and
+    /// other programs write to it all the time.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_in_place_of_a_configuration_has_not_changed() {
+        let dir = temp_dir("git-settled-device");
+        let (pipe, file) = (dir.join("pipe"), dir.join("config"));
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!(last_change(&["/dev/null".into(), pipe, dir.join("gone")]), None);
+        std::fs::write(&file, "").unwrap();
+        let time_of = |path: &Path| index_time(std::fs::metadata(path).unwrap().modified().unwrap());
+        assert_eq!(last_change(std::slice::from_ref(&file)), time_of(&file));
+        assert_eq!(last_change(&[dir.clone(), "/dev/null".into()]), time_of(&dir));
+    }
+
+    #[test]
+    fn old_copies_of_other_repositories_are_removed() {
+        let (dir, state_root, _) = unsettled_repo("git-settled-old");
+        let folders = ["0123456789abcdef", "00000000000000aa", "0000000000000-aa"].map(|name| state_root.join(name));
+        let now = SystemTime::now();
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+            for (name, days) in [("git-index-1-2", 15), ("git-index-3-4", 13), ("evidence", 15)] {
+                std::fs::write(folder.join(name), "x").unwrap();
+                touch(&folder.join(name), now - Duration::from_secs(days * 24 * 60 * 60));
+            }
+        }
+        remove_unused(&folders[0], Instant::now());
+        assert_eq!(names_in(&folders[1]).len(), 3, "no time left");
+        kept(&dir, &folders[0]);
+        // Its own: the newest from before, and the one just made.
+        let own = names_in(&folders[0]);
+        assert!(own.len() == 3 && own.contains(&"git-index-3-4".to_owned()), "{own:?}");
+        assert_eq!(names_in(&folders[1]), ["evidence", "git-index-3-4"]);
+        assert_eq!(names_in(&folders[2]).len(), 3, "not a state directory");
+    }
+
+    fn kept(dir: &Path, keep_in: &Path) -> ChangeSet {
+        session_changes_with(dir, "HEAD", None, &|_| true, &|_| true, Some(keep_in), far()).unwrap()
+    }
+
+    fn renew(dir: &Path, keep_in: &Path) -> Option<()> {
+        let _ = std::fs::remove_file(keep_in.join(SETTLED_RENEW_FILE));
+        Settled::of(dir, keep_in).unwrap().renew(dir, far())
+    }
+
+    /// Waits until files have a later second than any written so far. Not from
+    /// `file_secs`, which is late: a file can have the second after it.
+    fn next_second() {
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        while file_secs() <= started {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Writes 1.8 MB of `line` and commits it within one second, as a checkout
+    /// does, with `config` (`-c name=value`) for that alone, and waits until
+    /// the second is over. Files and index have the times the system gives.
+    #[cfg(unix)]
+    fn just_checked_out(name: &str, line: &str, config: &[&str]) -> (PathBuf, PathBuf) {
+        let dir = repo(name);
+        check_out(&dir, line, config);
+        (dir, temp_dir(&format!("{name}-state")))
+    }
+
+    #[cfg(unix)]
+    fn check_out(dir: &Path, line: &str, config: &[&str]) {
+        for _ in 0..50 {
+            for i in 0..40 {
+                write(dir, &long_name(i), &format!("{i}{line}").repeat(45_000 / line.len()));
+            }
+            // One that is older, as most of a long checkout are.
+            write(dir, "older.txt", "older\n");
+            touch(&dir.join("older.txt"), SystemTime::now() - Duration::from_secs(100));
+            std::thread::sleep(Duration::from_millis(15));
+            git(dir, &[config, &["add", "-A"]].concat());
+            git(dir, &[config, &["commit", "-qm", "x", "--allow-empty"]].concat());
+            let time_of = |path: &Path| index_time(std::fs::metadata(path).unwrap().modified().unwrap()).unwrap();
+            let (index, first) = (time_of(&dir.join(".git/index")), time_of(&dir.join(long_name(0))));
+            if first.0 == index.0 && index.1 != 0 && first.1 != 0 {
+                return next_second();
+            }
+        }
+        panic!("no second long enough, or a file system that keeps whole seconds");
+    }
+
+    /// Makes the copy without git, where the clock is enough for that.
+    #[cfg(unix)]
+    fn by_clock(dir: &Path, keep_in: &Path) -> bool {
+        let settled = Settled::of(dir, keep_in).unwrap();
+        settled.make_by_clock(dir, &settled.in_doubt().unwrap(), far()).is_some()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_settles_a_checkout_nobody_has_touched() {
+        let (dir, keep_in) = just_checked_out("git-clock", " line\n", &[]);
+        // Edits git sees by the size or the second, a new and a deleted file.
+        write(&dir, &long_name(1), "changed\n");
+        write(&dir, &long_name(2), &"2 LINE\n".repeat(7_500));
+        write(&dir, "new.txt", "n\n");
+        std::fs::remove_file(dir.join(long_name(4))).unwrap();
+        let own = dir.join(".git/index");
+        let before = (std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap());
+        let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+        assert_eq!(plain.files.len(), 4);
+        assert_eq!(kept(&dir, &keep_in), plain);
+        // The copy of the call before, or git would have written another.
+        let copy = keep_in.join(&names_in(&keep_in)[0]);
+        assert!(std::fs::read(&copy).unwrap() == before.0);
+        std::fs::remove_file(&copy).unwrap();
+        assert!(by_clock(&dir, &keep_in) && copy.exists());
+        assert_eq!(kept(&dir, &keep_in), plain);
+        assert_eq!((std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap()), before);
+        // And an edit after that, with the old size and time.
+        let file = dir.join(long_name(3));
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replacen("line", "LINE", 1)).unwrap();
+        touch(&file, time);
+        assert_eq!(kept(&dir, &keep_in).files.len(), 5);
+    }
+
+    /// Files with a new time and the old content, as an edit that was undone
+    /// leaves them, before the first call and between two. The diff is not
+    /// made on the own index for that: there may be no time left for it.
+    #[cfg(unix)]
+    #[test]
+    fn touched_files_do_not_cost_the_diff_on_the_copy() {
+        let (dir, keep_in) = just_checked_out("git-clock-touched", " line\n", &[]);
+        let own = dir.join(".git/index");
+        let state = || (std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap());
+        let before = state();
+        let all: Vec<String> = (0..40).map(long_name).collect();
+        for (at, touched) in [vec![long_name(3)], vec!["older.txt".to_owned()], all.clone(), all].into_iter().enumerate() {
+            for name in touched {
+                touch(&dir.join(name), SystemTime::now() - Duration::from_secs(50 + at as u64));
+            }
+            next_second();
+            for _ in 0..2 {
+                assert!(kept(&dir, &keep_in).files.is_empty());
+            }
+            // A diff on this index would have written it.
+            assert!(state() == before, "{at}");
+            let names = names_in(&keep_in);
+            assert_eq!(names.len(), 1, "{names:?}");
+            if at < 2 {
+                std::fs::remove_file(keep_in.join(&names[0])).unwrap();
+            }
+        }
+        // An edit after that with the old size and time is still seen.
+        let file = dir.join(long_name(3));
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replacen("line", "LINE", 1)).unwrap();
+        touch(&file, time);
+        assert_eq!(kept(&dir, &keep_in).files.len(), 1);
+    }
+
+    /// Settings with which git writes an index in a form that is not read
+    /// here. A copy written like that was thrown away, and git read the same
+    /// files again for every diff.
+    #[test]
+    fn a_copy_is_renewed_whatever_form_of_index_is_set() {
+        for (at, setting) in ["core.fsmonitor", "core.splitIndex"].into_iter().enumerate() {
+            let (dir, keep_in, then) = unsettled_repo(&format!("git-settled-form-{at}"));
+            // For fsmonitor the name of a hook, so that no daemon is started.
+            git(&dir, &["config", setting, if at == 0 { "no-such-hook" } else { "true" }]);
+            next_second();
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            let copy = keep_in.join(&names_in(&keep_in)[0]);
+            let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+            let first = made();
+            for i in 0..40 {
+                touch(&dir.join(long_name(i)), then - Duration::from_secs(50));
+            }
+            next_second();
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            renew(&dir, &keep_in);
+            let renewed = made();
+            assert!(renewed > first, "{setting}");
+            let written = index_time(renewed).unwrap().0;
+            assert_eq!(unsettled_bytes(&std::fs::read(&copy).unwrap(), written), Some(0), "{setting}");
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            assert_eq!((names_in(&keep_in).len(), made()), (1, renewed), "{setting}");
+        }
+    }
+
+    /// Files written again in the very second of the diff. A copy that git
+    /// writes in that second has all of them in doubt, and git reads them for
+    /// every diff on it.
+    #[test]
+    fn files_written_in_the_second_of_the_diff_do_not_stay_in_doubt() {
+        let (dir, keep_in, _) = unsettled_repo("git-settled-same-second");
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        let copy = keep_in.join(&names_in(&keep_in)[0]);
+        let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+        let mut first = made();
+        // The rest of a second is time enough, but for a busy machine.
+        let is_within = (0..20).any(|_| {
+            first = made();
+            next_second();
+            let started = file_secs();
+            for i in 0..40 {
+                write(&dir, &long_name(i), &format!("line {i}\n").repeat(6_000));
+            }
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            // Not one to wait a minute after.
+            assert_eq!(renew(&dir, &keep_in), Some(()));
+            crate::state::now_secs() == started
+        });
+        assert!(is_within);
+        assert_eq!(made(), first, "the copy from before");
+        next_second();
+        assert_eq!(renew(&dir, &keep_in), Some(()));
+        let settled = made();
+        assert!(settled > first);
+        let written = index_time(settled).unwrap().0;
+        assert_eq!(unsettled_bytes(&std::fs::read(&copy).unwrap(), written), Some(0));
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        assert_eq!((names_in(&keep_in).len(), made()), (1, settled));
+
+        // Settings that changed while git was at it are older than the index
+        // it wrote, which does not take the place of the copy.
+        touch(&dir.join(long_name(1)), UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        next_second();
+        touch(&dir.join(".git/config"), SystemTime::now());
+        assert_eq!(renew(&dir, &keep_in), Some(()));
+        assert_eq!((names_in(&keep_in).len(), made()), (1, settled));
+    }
+
+    /// git reads files with a new time twice when it may write the index: for
+    /// the diff, and for the index. A call that was ended between the two had
+    /// no answer, and left the next one with the same to do.
+    #[test]
+    fn a_diff_on_the_copy_does_not_wait_for_a_new_index() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-lock");
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        let settled = Settled::of(&dir, &keep_in).unwrap();
+        let made = || (names_in(&keep_in), std::fs::metadata(&settled.copy).unwrap().modified().unwrap());
+        let first = made();
+        for i in 0..40 {
+            touch(&dir.join(long_name(i)), then - Duration::from_secs(50));
+        }
+        write(&dir, &long_name(7), "edited\n");
+        next_second();
+        // git calls this whenever it has written an index.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = dir.join(".git/hooks/post-index-change");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\n: > .git/written\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let args = [&DIFF_ARGS[..], &["HEAD", "--"]].concat();
+        let diff = settled.diff(&dir, &args, far()).unwrap().stdout;
+        assert_eq!(parse_diff(&diff).len(), 1);
+        assert_eq!(made(), first);
+        assert!(!dir.join(".git/written").exists());
+        // Without the time for it there is no new copy, and for a minute none
+        // is tried.
+        assert_eq!(settled.renew(&dir, Instant::now()), None);
+        assert_eq!(settled.renew(&dir, far()), None);
+        assert_eq!(made().1, first.1);
+        assert_eq!(renew(&dir, &keep_in), Some(()));
+        let renewed = made();
+        assert!(renewed.0 == first.0 && renewed.1 > first.1);
+        assert_eq!(settled.diff(&dir, &args, far()).unwrap().stdout, diff);
+        // Nothing to gain.
+        assert_eq!(renew(&dir, &keep_in), None);
+        assert_eq!(made().1, renewed.1);
+    }
+
+    /// An edit of the same size, in the second the index was written in or
+    /// with its old mtime put back, is one git has to read the file for.
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_does_not_hide_an_edit_in_the_second_of_the_checkout() {
+        for put_back in [false, true] {
+            let (dir, keep_in) = just_checked_out("git-clock-edit", " line\n", &[]);
+            let time_of = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+            let file = dir.join(long_name(3));
+            let time = if put_back { time_of(&file) } else { time_of(&dir.join(".git/index")) + Duration::from_nanos(1) };
+            std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replacen("line", "LINE", 1)).unwrap();
+            touch(&file, time);
+            let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+            assert_eq!(plain.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [long_name(3)]);
+            assert!(!by_clock(&dir, &keep_in), "{put_back}");
+            for _ in 0..2 {
+                assert_eq!(kept(&dir, &keep_in), plain, "{put_back}");
+            }
+        }
+    }
+
+    /// Where git converts a file, one it reads can differ though nobody has
+    /// changed it: such a checkout is left to git.
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_is_not_enough_where_git_converts_files() {
+        for (line, cases) in [
+            (" line\n", &[
+                ("*.txt text eol=lf\n*.c text eol=crlf\n", true),
+                ("* text=auto eol=crlf\n", true),
+                ("*.c ident\n*.txt -ident -filter\n", true),
+                ("*.txt ident\n", false),
+                ("*.txt filter=x\n", false),
+                ("*.txt working-tree-encoding=UTF-16\n", false),
+            ][..]),
+            (" line\r\n", &[
+                ("* text=auto\n*.png binary\n", true),
+                ("*.txt -text eol=lf\n", true),
+                ("*.txt text\n", false),
+                ("*.txt eol=lf\n", false),
+                ("*.txt crlf\n", false),
+                ("[attr]mine text\n*.txt mine\n", false),
+            ][..]),
+        ] {
+            let (dir, keep_in) = just_checked_out("git-clock-attributes", line, &[]);
+            for (attributes, expected) in cases {
+                std::fs::write(dir.join(".gitattributes"), attributes).unwrap();
+                let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+                assert_eq!(by_clock(&dir, &keep_in), *expected, "{attributes}");
+                if *expected {
+                    // The call below is not made on it: the attributes are new.
+                    let copy = keep_in.join(&names_in(&keep_in)[0]);
+                    let args = [&DIFF_ARGS[..], &["HEAD", "--"]].concat();
+                    let (on_copy, own) = (run_on_index(&dir, &args, Some(&copy), far()), run(&dir, &args, far()));
+                    assert_eq!(on_copy.unwrap().stdout, own.unwrap().stdout, "{attributes}");
+                }
+                assert_eq!(kept(&dir, &keep_in), plain, "{attributes}");
+                for name in names_in(&keep_in) {
+                    std::fs::remove_file(keep_in.join(name)).unwrap();
+                }
+            }
+        }
+    }
+
+    /// A filter that keeps the size of a file, used for the checkout and gone
+    /// since: git shows what it wrote through it as changed.
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_does_not_hide_what_a_filter_made() {
+        let (dir, keep_in) = (repo("git-clock-filter"), temp_dir("git-clock-filter-state"));
+        let attributes = dir.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        // One file: git starts the filter for each, and all is to be done in a second.
+        std::fs::write(&attributes, "long-name-*-0.txt filter=up\n").unwrap();
+        check_out(&dir, " line\n", &["-c", "filter.up.clean=tr l L"]);
+        std::fs::remove_file(&attributes).unwrap();
+        assert!(!by_clock(&dir, &keep_in));
+        for _ in 0..2 {
+            assert_eq!(kept(&dir, &keep_in).files.len(), 1);
+        }
+    }
+
+    /// Files that git converted at the checkout, by a setting that is gone:
+    /// untouched, and still not what is in the index.
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_does_not_hide_what_the_checkout_converted() {
+        let (dir, keep_in) = just_checked_out("git-clock-converted", " line\r\n", &["-c", "core.autocrlf=true"]);
+        let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+        assert_eq!(plain.files.len(), 40);
+        assert!(!by_clock(&dir, &keep_in));
+        for _ in 0..2 {
+            assert_eq!(kept(&dir, &keep_in), plain);
+        }
     }
 
     #[test]
@@ -3061,14 +4515,37 @@ index 587be6b..0000000
         assert!(all.files[contents.len()].binary);
 
         for asked in ["", "new/f001.txt", "tracked.txt"] {
-            let some = session_changes_with(&dir, &base, None, &|path| path == asked, None, far()).unwrap();
+            let some = session_changes_with(&dir, &base, None, &|_| true, &|path| path == asked, None, far()).unwrap();
             let mut want = all.clone();
             want.files.iter_mut().filter(|f| f.path != asked).for_each(|f| f.lines.clear());
             assert_eq!(some, want, "lines asked for: {asked:?}");
         }
 
         let rels: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-        let late = untracked_changes(&dir, &rels, None, &|_| true, Instant::now());
+        // A larger file whose content is not wanted is not read. The others
+        // keep their hashes, also on either side of the last one that is read.
+        for i in contents.len()..MAX_UNTRACKED_READ + 5 {
+            let size = SMALL_UNTRACKED_BYTES as usize + i % 2;
+            write(&dir, &format!("new/f{i:03}.txt"), &"y".repeat(size));
+        }
+        let all = session_changes(&dir, &base, None, far()).unwrap();
+        let wanted = |path: &str| path.ends_with("1.txt");
+        let some = session_changes_with(&dir, &base, None, &wanted, &|_| true, None, far()).unwrap();
+        assert_eq!(some.files.len(), all.files.len());
+        let mut unread = 0;
+        for (i, (some, all)) in some.files.iter().zip(&all.files).enumerate() {
+            let small = std::fs::metadata(dir.join(&some.path)).unwrap().len() <= SMALL_UNTRACKED_BYTES;
+            if i >= MAX_UNTRACKED_READ || small || wanted(&some.path) {
+                assert_eq!(some, all);
+            } else {
+                unread += 1;
+                assert!(some.binary && some.lines.is_empty(), "{}", some.path);
+                assert_ne!(some.change_hash, all.change_hash, "{}", some.path);
+            }
+        }
+        assert!(unread > 100, "{unread}");
+
+        let late = untracked_changes(&dir, &rels, None, &|_| true, &|_| true, Instant::now());
         assert!(late.unwrap_err().to_string().contains("deadline exceeded"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3233,7 +4710,9 @@ index 587be6b..0000000
     /// Asserts that `changes_for` tells `rules` what one patch of everything
     /// tells them. Returns the findings and whether the short way was taken.
     fn assert_same_as_whole_patch(root: &Path, sides: &[&str], rules: &CompiledArtifactSet) -> (usize, bool) {
-        let mut whole = diff_files(root, sides, &[], far()).unwrap();
+        let patch = run(root, &[&DIFF_ARGS[..], sides, &["--"]].concat(), far()).unwrap();
+        assert!(patch.ok());
+        let mut whole = parse_diff_without_hash(&patch.stdout);
         whole.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let got = changes_for(root, sides, rules, far()).unwrap();
         let names = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone())).collect::<Vec<_>>();
@@ -3295,11 +4774,30 @@ index 587be6b..0000000
         assert!(assert_same_as_whole_patch(&dir, &["HEAD", "c1"], &rules).1);
         assert!(range_changes(&dir, "c1", "no-such-rev", &rules, far()).is_err());
 
-        // A file moved out of scope or into it: only the whole patch says so.
+        // A file moved out of scope or into it: `-M` pairs what is added with
+        // what is deleted, and the lockfile is still not read.
         git(&dir, &["mv", "migrations/1.sql", "src/moved.sql"]);
-        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (1, false));
+        git(&dir, &["mv", "src/old.ts", "old.ts"]);
+        git(&dir, &["rm", "-qf", "src/mode.ts"]);
+        write(&dir, "src/new.ts", "TODO new\n");
+        write(&dir, "app.lock", "1\nTODO\n");
+        git(&dir, &["add", "."]);
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.status.as_str(), f.old_path.as_deref(), f.lines.len())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("app.lock", "modified", None, 0),
+                ("old.ts", "renamed", Some("src/old.ts"), 0),
+                ("src/mode.ts", "deleted", None, 0),
+                ("src/moved.sql", "renamed", Some("migrations/1.sql"), 0),
+                ("src/new.ts", "added", None, 1),
+            ]
+        );
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (2, true));
         git(&dir, &["reset", "-q", "--hard"]);
-        // More files than are named one by one.
+        // Up to the most files that are named, and more: the lockfile is
+        // named then, as one to leave out.
         for i in 0..MAX_NAMED_FILES {
             write(&dir, &format!("src/many/{i}.ts"), "TODO\n");
         }
@@ -3308,7 +4806,20 @@ index 587be6b..0000000
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES, true));
         write(&dir, "src/one-more.ts", "TODO\n");
         git(&dir, &["add", "."]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, true));
+        // Too many of both.
+        for i in 0..MAX_NAMED_FILES {
+            write(&dir, &format!("dist/{i}.js"), "TODO\n");
+        }
+        git(&dir, &["add", "."]);
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, false));
+        // A folder that moves, next to one line of a lockfile.
+        git(&dir, &["reset", "-q", "app.lock", "dist"]);
+        git(&dir, &["commit", "-qm", "many"]);
+        git(&dir, &["mv", "src/many", "src/moved"]);
+        git(&dir, &["add", "app.lock"]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (0, true));
+        git(&dir, &["reset", "-q", "--soft", "HEAD~1"]);
         git(&dir, &["reset", "-q", "--hard"]);
         // A submodule.
         git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,src/sub"]);
@@ -3323,6 +4834,71 @@ index 587be6b..0000000
         assert!(!assert_same_as_whole_patch(&dir, &["--cached"], &rules).1);
     }
 
+    /// Git holds every file of a repository against every name it is given.
+    #[test]
+    fn git_is_given_few_names() {
+        let asked: std::collections::BTreeMap<_, _> = (0..290).map(|i| (format!("src/{i}.ts"), i)).collect();
+        assert_eq!(fewest_pathspecs(&asked, &["a.lock"], FEW_NAMES).unwrap(), [":(top)", ":(top,exclude,literal)a.lock"]);
+        assert_eq!(fewest_pathspecs(&[("a.ts".to_owned(), 0)].into(), &["a.lock", "b.js"], FEW_NAMES).unwrap(), [":(top,literal)a.ts"]);
+        let few: std::collections::BTreeMap<_, _> = asked.clone().into_iter().take(FEW_NAMES).collect();
+        assert_eq!(fewest_pathspecs(&few, &["a.lock"], FEW_NAMES).unwrap().len(), FEW_NAMES);
+        let rest: Vec<&str> = asked.keys().map(String::as_str).collect();
+        assert_eq!(fewest_pathspecs(&asked, &rest, MAX_NAMED_FILES).unwrap().len(), 290);
+        assert_eq!(fewest_pathspecs(&asked, &rest, 289), None);
+        // Fewer names, but too long for a command line.
+        let long = "x".repeat(MAX_PATHSPEC_BYTES);
+        assert_eq!(fewest_pathspecs(&asked, &[&long], MAX_NAMED_FILES).unwrap().len(), 290);
+
+        let dir = repo("git-few-names");
+        assert_eq!(most_names(&dir), MAX_NAMED_FILES);
+        let index = std::fs::File::create(dir.join(".git/index")).unwrap();
+        index.set_len(NAMES_TIMES_INDEX_BYTES / 20).unwrap();
+        assert_eq!(most_names(&dir), 20);
+        index.set_len(NAMES_TIMES_INDEX_BYTES).unwrap();
+        assert_eq!(most_names(&dir), FEW_NAMES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `check` stops where git prints more than `MAX_CHILD_OUTPUT`.
+    #[test]
+    fn a_patch_no_rule_reads_may_be_of_any_size() {
+        let rules = rules(&[("no-todo", "paths: ['src/**']", "TODO")]);
+        let dir = repo("git-large-unread");
+        write(&dir, "bundle.js", "0\n");
+        write(&dir, "gone.ts", "a\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c1"]);
+        let line = "x".repeat(1024 * 1024 - 1) + "\n";
+        write(&dir, "bundle.js", &line.repeat(65));
+        write(&dir, "src/new.ts", "TODO\n");
+        std::fs::remove_file(dir.join("gone.ts")).unwrap();
+        git(&dir, &["add", "-A"]);
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.lines.len())).collect();
+        assert_eq!(seen, [("bundle.js", 0), ("gone.ts", 0), ("src/new.ts", 1)]);
+        // The patch of everything is too large. A file that is only
+        // deleted is in the way of neither.
+        assert!(diff_files(&dir, &["--cached"], &[], far()).is_err());
+        git(&dir, &["commit", "-qm", "c2"]);
+        git(&dir, &["rm", "-q", "bundle.js"]);
+        assert_eq!(diff_files(&dir, &["--cached"], &[], far()).unwrap().len(), 1);
+        // A patch that is too large without the unread files ends the check:
+        // the patch of everything is not made after it.
+        write(&dir, "a.lock", "1\n");
+        git(&dir, &["reset", "-q", "--hard"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c3"]);
+        write(&dir, "a.lock", "2\n");
+        git(&dir, &["mv", "bundle.js", "moved.js"]);
+        write(&dir, "moved.js", &line.replace('x', "y").repeat(65));
+        git(&dir, &["add", "."]);
+        let read = changes_read_by(&dir, &["--cached"], &rules, far()).unwrap();
+        assert_eq!(read.unwrap_err().to_string(), "git diff: output too large");
+        assert!(staged_changes(&dir, &rules, far()).is_err());
+        // On Windows a git that was just stopped may still have a file open.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_repo_without_commits_has_staged_changes() {
         let dir = repo("git-staged-first");
@@ -3335,7 +4911,8 @@ index 587be6b..0000000
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached", EMPTY_TREE], &rules), (1, true));
     }
 
-    /// Pairs of commits of a history made of every kind of change, under git
+    /// Pairs of commits of a history made of every kind of change (files moved,
+    /// copied and linked, changes of mode, binaries, a submodule), under git
     /// settings that change what a patch looks like.
     #[test]
     fn the_short_way_finds_what_the_whole_patch_finds() {
@@ -3351,22 +4928,37 @@ index 587be6b..0000000
         };
         write(&dir, ".gitattributes", "*.nodiff.ts -diff\n*.forced.md diff\n");
         let mut commits = Vec::new();
+        let (mut submodule, mut written) = (0, Vec::<PathBuf>::new());
         for c in 0..40 {
+            write(&dir, "app.lock", &format!("TODO {c}\n"));
+            let mut chmod = Vec::new();
             for _ in 0..1 + pick(6) {
                 let place = ["src", "src/a b", "lib", "migrations", "src/\u{e9}"][pick(5)];
                 let end = ["ts", "gen.ts", "nodiff.ts", "forced.md", "md"][pick(5)];
-                let rel = format!("{place}/f{}.{end}", pick(4));
+                // Windows allows no `"` and no tab in a name.
+                let odd = if cfg!(windows) { "odd [a]" } else { "odd \"[a]*\t" };
+                let rel = format!("{place}/{}.{end}", ["f0", "f1", "f2", odd][pick(4)]);
                 let path = dir.join(&rel);
-                match pick(8) {
-                    // Now and then, so that some ranges have no deleted file.
-                    0 if c % 4 == 0 => {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    1 if c % 4 == 0 && path.exists() => {
-                        std::fs::rename(&path, dir.join(format!("{place}/moved{}.{end}", pick(4)))).unwrap();
+                let other = dir.join(["src", "lib", "migrations"][pick(3)]).join(format!("other{}.{end}", pick(4)));
+                std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+                // One written before, if it is still there.
+                let from = written.get(pick(written.len().max(1))).filter(|from| from.is_file());
+                match (pick(12), from) {
+                    (0, Some(from)) => std::fs::remove_file(from).unwrap(),
+                    (1 | 2, Some(from)) => std::fs::rename(from, other).unwrap(),
+                    (3, Some(from)) => drop(std::fs::copy(from, other).unwrap()),
+                    (4, _) => chmod.push(rel),
+                    // Rarely, as it is not found the short way.
+                    (5, _) if pick(6) == 0 => submodule = pick(9),
+                    #[cfg(unix)]
+                    (6, _) => {
+                        let link = other.with_extension("link.ts");
+                        let _ = std::fs::remove_file(&link);
+                        std::os::unix::fs::symlink(["TODO", "TODO b"][pick(2)], link).unwrap();
                     }
                     _ => {
-                        let mut body = std::fs::read(&path).unwrap_or_default();
+                        let mut body = std::fs::read(&path)
+                            .unwrap_or_else(|_| (0..8).map(|_| format!("{}\n", pick(5000))).collect::<String>().into_bytes());
                         for _ in 0..1 + pick(4) {
                             let line: &[u8] = [
                                 &b"TODO this\n"[..],
@@ -3390,15 +4982,20 @@ index 587be6b..0000000
                             body.pop();
                         }
                         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                        std::fs::write(path, body).unwrap();
+                        std::fs::write(&path, body).unwrap();
+                        written.push(path);
                     }
                 }
             }
             git(&dir, &["add", "-A"]);
+            for rel in chmod.iter().filter(|rel| dir.join(rel).is_file()) {
+                git(&dir, &["update-index", "--chmod=+x", rel]);
+            }
+            git(&dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{:040x},vendor", submodule + 1)]);
             git(&dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
             commits.push(head(&dir, far()).unwrap().unwrap());
         }
-        let (mut found, mut short) = (0, 0);
+        let (mut found, mut short, mut moved) = (0, 0, 0);
         for round in 0..90 {
             if round % 15 == 0 {
                 let (key, value) = [
@@ -3416,9 +5013,11 @@ index 587be6b..0000000
             let (n, took_it) = assert_same_as_whole_patch(&dir, &[&commits[at], &commits[to]], &rules);
             found += usize::from(took_it && n > 0);
             short += usize::from(took_it);
+            let files = changes_for(&dir, &[&commits[at], &commits[to]], &rules, far()).unwrap();
+            moved += usize::from(took_it && files.iter().any(|f| f.status == FileStatus::Renamed));
         }
         // The comparison says something only where the two ways differ.
-        assert!(short >= 30 && found >= 20, "{short} short, {found} with findings");
+        assert!(short >= 40 && found >= 20 && moved >= 10, "{short} short, {found} with findings, {moved} with a moved file");
     }
 
     #[test]
@@ -3426,7 +5025,7 @@ index 587be6b..0000000
         let (none, a, b) = ("0".repeat(40), "a".repeat(40), "b".repeat(40));
         let read = |raw: &str| {
             let files = parse_raw_diff(raw.as_bytes())?;
-            Some(files.into_iter().map(|(f, new)| (f.path, f.status, new)).collect::<Vec<_>>())
+            Some(files.into_iter().map(|raw| (raw.file.path.clone(), raw.file.status, raw.has_new_content())).collect::<Vec<_>>())
         };
         let added = format!(":000000 100644 {none} {a} A\0src/a\nb.ts\0");
         let mode = format!(":100644 100755 {a} {a} M\0m\0");
@@ -3440,12 +5039,22 @@ index 587be6b..0000000
             ]
         );
         assert_eq!(read(""), Some(vec![]));
-        for odd in [
+        for own_form in [
             format!(":100644 120000 {a} {b} T\0x\0"),
-            format!(":100644 100644 {a} {b} R100\0x\0y\0"),
             format!(":000000 100644 {none} {none} U\0x\0"),
-            format!(":160000 160000 {a} {b} M\0sub\0"),
-            format!(":000000 160000 {none} {b} A\0sub\0"),
+            format!(":160000 160000 {a} {b} M\0x\0"),
+            format!(":000000 160000 {none} {b} A\0x\0"),
+        ] {
+            let files = parse_raw_diff(format!("{own_form}{mode}").as_bytes()).unwrap();
+            assert_eq!(files.iter().map(|raw| (raw.file.path.as_str(), raw.only_in_patch)).collect::<Vec<_>>(), [("x", true), ("m", false)]);
+        }
+        let moved = parse_raw_diff(format!(":100644 100644 {a} {a} R100\0x\0y\0{mode}").as_bytes()).unwrap();
+        assert_eq!((moved.len(), moved[0].file.path.as_str(), moved[0].file.old_path.as_deref()), (2, "y", Some("x")));
+        assert!(moved[0].file.status == FileStatus::Renamed && !moved[0].has_new_content());
+        for odd in [
+            format!(":100644 100644 {a} {b} R090\0x\0y\0"),
+            format!(":100644 100644 {a} {a} R100\0x\0"),
+            format!(":100644 100644 {a} {a} X\0x\0"),
             format!(":100644 100644 {} {} M\0x\0", &a[..7], &b[..7]),
             format!("::100644 100644 100644 {a} {b} {b} MM\0x\0"),
             format!("{mode}{}", gone.trim_end_matches('\0')),
@@ -3642,6 +5251,11 @@ index 587be6b..0000000
     /// `git fast-import`: files added, edited, removed, moved, copied and
     /// swapped for links, submodules, binaries, awkward names, a merge.
     fn random_history(dir: &Path, seed: u64, commits: usize) {
+        random_history_of(dir, seed, commits, "");
+    }
+
+    /// `start` is how every file starts.
+    fn random_history_of(dir: &Path, seed: u64, commits: usize, start: &str) {
         const DIRS: &[&str] = &["", "src/", "src/ok/", "db/migrations/", "a b/", "\u{e9}/", "test/"];
         const NAMES: &[&str] = &[
             "a.test.ts", "b.test.ts", "c.ts", "x.lock", "0001.sql", "sp ace.test.ts",
@@ -3652,7 +5266,7 @@ index 587be6b..0000000
         const LINES: &[&str] = &["it.skip(\"a\")", "const a = 1;", "// it.skip", "foo()", "}", "", "--- a/x", "+++ b/x"];
         let mut n = Numbers(seed * 7919 + 1);
         let body = |n: &mut Numbers, max: usize| -> Vec<u8> {
-            let mut text = if n.below(12) == 0 { "\0".to_owned() } else { String::new() };
+            let mut text = if n.below(12) == 0 { format!("\0{start}") } else { start.to_owned() };
             for _ in 0..n.below(max) {
                 text += &format!("{} {}\n", n.one_of(LINES), n.below(9));
             }
@@ -3885,6 +5499,53 @@ index 587be6b..0000000
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Which lines of a change are the added ones is for git to choose, and
+    /// it chooses as it does for someone without a setting, as in CI.
+    #[test]
+    fn the_lines_added_do_not_depend_on_the_users_diff_algorithm() {
+        let dir = repo("git-algorithm");
+        write(&dir, "a.txt", "a\nb\nb\n");
+        write(&dir, "b.md", "1\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        let base = head(&dir, far()).unwrap().unwrap();
+        write(&dir, "a.txt", "d\nb\na\n");
+        // No rule reads this one, so that the other is asked for by its name.
+        write(&dir, "b.md", "2\n");
+        git(&dir, &["commit", "-qam", "change"]);
+        let tip = head(&dir, far()).unwrap().unwrap();
+        let rules = rules(&[("no-d", "paths: ['*.txt']", "d")]);
+        let reads: &dyn Fn(&str) -> bool = &|p| p == "a.txt";
+        let read = || {
+            let session = session_changes(&dir, &base, None, far()).unwrap().files;
+            let range = range_changes(&dir, &base, &tip, &rules, far()).unwrap().files;
+            git(&dir, &["reset", "-q", "--soft", &base]);
+            let staged = staged_changes(&dir, &rules, far()).unwrap().files;
+            git(&dir, &["reset", "-q", "--soft", &tip]);
+            let (mut whole, mut by_name) = (Vec::new(), Vec::new());
+            scan_recent_commits(&dir, 1, far(), &mut |c| whole.extend(c.files)).unwrap();
+            scan_recent_commits_reading(&dir, 1, far(), Some(reads), &mut |c| by_name.extend(c.files)).unwrap();
+            [("session", session), ("range", range), ("staged", staged), ("log", whole), ("log by name", by_name)]
+        };
+        let plain = read();
+        for (what, files) in &plain {
+            let lines: Vec<(u32, &str)> = files[0].lines.iter().map(|l| (l.line, l.text.as_str())).collect();
+            assert_eq!(lines, [(1, "d"), (3, "a")], "{what}");
+        }
+        // Set for all files, and for the files of one kind.
+        write(&dir, ".git/info/attributes", "*.txt diff=x\n");
+        for key in ["diff.algorithm", "diff.x.algorithm"] {
+            for value in ["histogram", "patience", "minimal"] {
+                git(&dir, &["config", key, value]);
+                for (now, plain) in read().iter().zip(&plain) {
+                    assert_eq!(now, plain, "{key}={value}");
+                }
+            }
+            git(&dir, &["config", "--unset", key]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The empty tree has another name in a repository of SHA-256 objects.
     #[test]
     fn a_sha256_repository_without_commits_is_diffed() {
@@ -3934,6 +5595,496 @@ index 587be6b..0000000
             std::fs::remove_dir_all(&dir).unwrap();
             std::fs::remove_dir_all(&origin).unwrap();
         }
+    }
+
+    /// A clone without a filter and one with a filter and a sparse checkout
+    /// of `src`, after the pull of one commit: what it changes in `src`, in
+    /// `libs`, which has a part that is checked out, and in `docs`. The
+    /// remote is gone from then on. The commit before the pull comes with it.
+    struct Pulled {
+        full: PathBuf,
+        sparse: PathBuf,
+        base: String,
+    }
+
+    fn pulled(tag: &str) -> Pulled {
+        let origin = repo(&format!("git-{tag}-origin"));
+        let text = |name: &str| (0..30).map(|n| format!("{name} {n}\n")).collect::<String>();
+        for path in ["src/a.txt", "src/b.txt", "src/old.txt", "src/moved-out.txt", "docs/a.md", "docs/gone.md", "docs/deep/moved-in.md", "docs/moved.md", "libs/in/x.txt", "libs/out/y.txt"] {
+            write(&origin, path, &text(path));
+        }
+        // Moved as they are, into what is checked out and out of it.
+        const AS_THEY_ARE: [(&str, &str); 2] = [("docs/deep/in.txt", "src/in.txt"), ("src/left.txt", "docs/left.txt")];
+        for (from, _) in AS_THEY_ARE {
+            write(&origin, from, &text(from));
+        }
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "one"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", paths::for_git(&origin).display()).replace('\\', "/");
+        let clones = [("full", &[][..]), ("sparse", &["--filter=blob:none", "--sparse"][..])].map(|(name, more)| {
+            let dir = temp_dir(&format!("git-{tag}-{name}"));
+            git(&dir, &[&["clone", "-q"][..], more, &[&url, "."]].concat());
+            if name == "sparse" {
+                git(&dir, &["sparse-checkout", "set", "src", "libs/in"]);
+            }
+            dir
+        });
+        let base = head(&origin, far()).unwrap().unwrap();
+
+        write(&origin, "src/a.txt", &(text("src/a.txt") + "TODO upstream\n"));
+        write(&origin, "src/new.txt", &(text("src/old.txt") + "one more\n"));
+        write(&origin, "docs/moved-out.txt", &(text("src/moved-out.txt") + "one more\n"));
+        write(&origin, "src/moved-in.txt", &(text("docs/deep/moved-in.md") + "one more\n"));
+        write(&origin, "docs/there.md", &text("docs/moved.md"));
+        for path in ["docs/a.md", "docs/new.md", "libs/in/x.txt", "libs/out/y.txt"] {
+            write(&origin, path, "TODO upstream\n");
+        }
+        for (from, to) in AS_THEY_ARE {
+            std::fs::rename(origin.join(from), origin.join(to)).unwrap();
+        }
+        for path in ["src/old.txt", "src/moved-out.txt", "docs/deep/moved-in.md", "docs/moved.md", "docs/gone.md"] {
+            std::fs::remove_file(origin.join(path)).unwrap();
+        }
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "two"]);
+        for dir in &clones {
+            git(dir, &["pull", "-q", "--ff-only"]);
+            git(dir, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+            write(dir, "src/b.txt", "by the agent\n");
+            write(dir, "src/untracked.txt", "by the agent\n");
+        }
+        std::fs::remove_dir_all(&origin).unwrap();
+        let [full, sparse] = clones;
+        assert!(sparse.join("src/new.txt").exists() && !sparse.join("docs").exists() && !sparse.join("libs/out").exists());
+        Pulled { full, sparse, base }
+    }
+
+    impl Pulled {
+        fn change_set(&self, dir: &Path, want_lines: WantLines<'_>) -> Result<ChangeSet> {
+            session_changes_with(dir, &self.base, None, &|_| true, want_lines, None, far())
+        }
+
+        fn changes(&self, dir: &Path, want_lines: WantLines<'_>) -> Result<Vec<FileChange>> {
+            Ok(self.change_set(dir, want_lines)?.files)
+        }
+
+        /// As if git had fetched all there is.
+        fn bring_the_objects(&self) {
+            let objects = self.full.join(".git/objects");
+            let line = format!("{}\n", paths::for_git(&objects).display()).replace('\\', "/");
+            write(&self.sparse, ".git/objects/info/alternates", &line);
+        }
+
+        fn remove(self) {
+            for dir in [&self.full, &self.sparse] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    fn told_by_git_2_41() -> bool {
+        let dir = repo("git-check-rules");
+        write(&dir, ".git/info/sparse-checkout", "/*\n");
+        are_checked_out(&dir, &["a".to_owned()], far())
+    }
+
+    #[test]
+    fn what_is_not_checked_out_is_not_fetched_to_tell_the_changes() {
+        let pulled = pulled("absent");
+        let lines_of_src = |path: &str| path.starts_with("src/");
+        let full = pulled.changes(&pulled.full, &lines_of_src).unwrap();
+        let sparse = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+
+        // What is checked out is as in the full clone, also a file that was
+        // moved here as it is.
+        let edited_and_moved = |f: &FileChange| f.path.contains("moved") || f.path == "src/new.txt" || f.path == "src/old.txt";
+        let is_checked_out = |f: &FileChange| (f.path.starts_with("src/") || f.path.starts_with("libs/in/")) && !edited_and_moved(f);
+        let checked_out = |files: &[FileChange]| files.iter().filter(|f| is_checked_out(f)).cloned().collect::<Vec<_>>();
+        assert_eq!(checked_out(&sparse), checked_out(&full));
+        let paths = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status)).collect::<Vec<_>>();
+        use FileStatus::{Added, Deleted, Modified, Renamed, Untracked};
+        assert_eq!(
+            paths(&checked_out(&full)),
+            [
+                ("libs/in/x.txt", Modified),
+                ("src/a.txt", Modified),
+                ("src/b.txt", Modified),
+                ("src/in.txt", Renamed),
+                ("src/untracked.txt", Untracked),
+            ]
+            .map(|(path, status)| (path.to_owned(), status))
+        );
+        // The rest is all there. To see that a file was moved and edited git
+        // needs both contents.
+        let rest: Vec<FileChange> = sparse.iter().filter(|f| !is_checked_out(f)).cloned().collect();
+        assert_eq!(
+            paths(&rest),
+            [
+                ("docs/a.md", Modified),
+                ("docs/deep/moved-in.md", Deleted),
+                ("docs/gone.md", Deleted),
+                ("docs/left.txt", Renamed),
+                ("docs/moved-out.txt", Added),
+                ("docs/new.md", Added),
+                ("docs/there.md", Renamed),
+                ("libs/out/y.txt", Modified),
+                ("src/moved-in.txt", Added),
+                ("src/moved-out.txt", Deleted),
+                ("src/new.txt", Added),
+                ("src/old.txt", Deleted),
+            ]
+            .map(|(path, status)| (path.to_owned(), status))
+        );
+        let hashes: HashSet<&str> = rest.iter().map(|f| f.change_hash.as_str()).collect();
+        assert!(hashes.len() == rest.len() && !hashes.contains(""), "{rest:?}");
+        let moved = |files: &[FileChange]| {
+            files.iter().filter(|f| f.status == Renamed).map(|f| (f.path.clone(), f.old_path.clone())).collect::<HashSet<_>>()
+        };
+        let pairs = moved(&full);
+        assert!(moved(&sparse).is_subset(&pairs) && pairs.len() == moved(&sparse).len() + 3, "{pairs:?}");
+        // Those three, and `docs/gone.md` with `docs/new.md` for all git knows.
+        assert_eq!(pulled.change_set(&pulled.sparse, &lines_of_src).unwrap().untold_moves, 4);
+        assert_eq!(pulled.change_set(&pulled.full, &lines_of_src).unwrap().untold_moves, 0);
+
+        // An index in which a directory that is not checked out is one entry
+        // changes nothing.
+        git(&pulled.sparse, &["sparse-checkout", "reapply", "--sparse-index"]);
+        assert_eq!(pulled.changes(&pulled.sparse, &lines_of_src).unwrap(), sparse);
+
+        // A commit of what is checked out changes no hash.
+        git(&pulled.sparse, &["add", "-A"]);
+        git(&pulled.sparse, &["commit", "-qm", "three"]);
+        let committed = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+        let hashes = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.change_hash.clone())).collect::<Vec<_>>();
+        assert_eq!(hashes(&committed), hashes(&sparse));
+
+        // A link in the place of a file is told by its patch, and no other
+        // file in another way for it.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(pulled.sparse.join("src/b.txt")).unwrap();
+            std::os::unix::fs::symlink("a.txt", pulled.sparse.join("src/b.txt")).unwrap();
+            let linked = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+            let others = |files: &[FileChange]| hashes(files).into_iter().filter(|(path, _)| path != "src/b.txt").collect::<Vec<_>>();
+            assert_eq!(others(&linked), others(&sparse));
+            assert_ne!(hashes(&linked), hashes(&sparse));
+        }
+        pulled.remove();
+    }
+
+    /// The lines of a file that is not checked out are left out, whether its
+    /// blobs are here or not, and told on request: an error where the remote
+    /// is gone. Nothing else is told in another way for it.
+    #[test]
+    fn the_lines_of_a_file_that_is_not_checked_out_change_nothing_else() {
+        let pulled = pulled("lines");
+        let without_lines = pulled.change_set(&pulled.sparse, &|_| false).unwrap();
+        let all = &|_: &str| true;
+        let mut left_out = pulled.change_set(&pulled.sparse, all).unwrap();
+        assert!(left_out.lines_left_out && !without_lines.lines_left_out);
+        assert!(!pulled.change_set(&pulled.sparse, &|path| path == "src/a.txt" || path == "docs/gone.md").unwrap().lines_left_out);
+        let before = left_out.clone();
+        assert!(tell_lines(&pulled.sparse, &mut left_out, all, far()).is_err());
+        assert_eq!(left_out, before);
+        pulled.bring_the_objects();
+        assert_eq!(pulled.change_set(&pulled.sparse, all).unwrap(), before);
+
+        tell_lines(&pulled.sparse, &mut left_out, all, far()).unwrap();
+        assert!(!left_out.lines_left_out);
+        let mut with_lines = left_out.files;
+        let full = pulled.changes(&pulled.full, all).unwrap();
+        for path in ["docs/a.md", "docs/new.md", "libs/out/y.txt", "src/a.txt"] {
+            let lines = |files: &[FileChange]| files.iter().find(|f| f.path == path).unwrap().lines.clone();
+            assert_eq!(lines(&with_lines), lines(&full), "{path}");
+            assert!(lines(&full).iter().any(|l| l.text == "TODO upstream"), "{path}");
+        }
+        for file in &mut with_lines {
+            file.lines.clear();
+        }
+        assert_eq!(with_lines, without_lines.files);
+        assert_eq!(pulled.change_set(&pulled.sparse, &|_| false).unwrap(), without_lines);
+        // Who wants everything of every file has it as in a full clone.
+        let everything = |dir: &Path| session_changes(dir, &pulled.base, None, far()).unwrap();
+        assert_eq!(everything(&pulled.sparse), everything(&pulled.full));
+        pulled.remove();
+    }
+
+    /// Of a file that was moved here and edited, the lines it had before are
+    /// no new ones. Its hash stays: a test run does not ask for lines.
+    #[test]
+    fn the_new_lines_of_a_file_that_was_moved_here_are_told_on_request() {
+        let pulled = pulled("moved-here");
+        let lines_of_src = |path: &str| path.starts_with("src/");
+        let mut changes = pulled.change_set(&pulled.sparse, &lines_of_src).unwrap();
+        let before = changes.clone();
+        let of = |changes: &ChangeSet, path: &str| changes.files.iter().find(|f| f.path == path).unwrap().clone();
+        assert_eq!(of(&changes, "src/moved-in.txt").lines.len(), 31);
+        // The remote is gone: an error, not a guess.
+        assert!(tell_lines(&pulled.sparse, &mut changes, &lines_of_src, far()).is_err());
+        assert_eq!(changes, before);
+
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "reapply", "--sparse-index"]);
+        tell_lines(&pulled.sparse, &mut changes, &lines_of_src, far()).unwrap();
+        let full = pulled.change_set(&pulled.full, &lines_of_src).unwrap();
+        let moved = of(&changes, "src/moved-in.txt");
+        assert_eq!(moved.lines, of(&full, "src/moved-in.txt").lines);
+        assert_eq!(moved.lines, [ChangedLine { line: 31, text: "one more".to_owned() }]);
+        for f in changes.files.iter_mut().filter(|f| f.path == moved.path) {
+            f.lines = of(&before, "src/moved-in.txt").lines;
+        }
+        // Nor the lines of one that was moved within the checkout.
+        assert_eq!(of(&changes, "src/new.txt").lines, of(&full, "src/new.txt").lines);
+        for f in changes.files.iter_mut().filter(|f| f.path == "src/new.txt") {
+            f.lines = of(&before, "src/new.txt").lines;
+        }
+        assert_eq!(changes, before);
+        pulled.remove();
+    }
+
+    /// A file that was moved and edited before the session, and not committed,
+    /// is the user's work at both ends, also after a pull. One that was deleted
+    /// upstream or in the session is not.
+    #[test]
+    fn both_ends_of_a_file_moved_before_the_session_are_from_before_it() {
+        let pulled = pulled("moved-before");
+        for (from, to) in [("src/b.txt", "src/c.txt"), ("libs/in/x.txt", "libs/in/z.txt")] {
+            git(&pulled.sparse, &["mv", from, to]);
+        }
+        let text = std::fs::read_to_string(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/c.txt", &(0..31).map(|n| format!("src/b.txt {n}\n")).collect::<String>());
+        std::fs::remove_file(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/aa.txt", &(text + "in the session\n"));
+        git(&pulled.sparse, &["add", "-A"]);
+        let in_an_hour = SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(pulled.sparse.join("src/aa.txt")).unwrap().set_modified(in_an_hour).unwrap();
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+
+        let changes = session_changes_with(&pulled.sparse, &pulled.base, Some(started), &|_| true, &|_| false, None, far()).unwrap();
+        assert!(changes.untold_moves > 0);
+        let gone = changes.files.iter().filter(|f| f.status == FileStatus::Deleted && !f.path.starts_with("docs/"));
+        let gone: Vec<(&str, bool)> = gone.map(|f| (f.path.as_str(), f.pre_session)).collect();
+        assert_eq!(
+            gone,
+            [("libs/in/x.txt", true), ("src/a.txt", false), ("src/b.txt", true), ("src/moved-out.txt", false), ("src/old.txt", false)]
+        );
+        pulled.remove();
+    }
+
+    #[test]
+    fn a_message_names_the_command_after_the_settings() {
+        let late = |args: &[&str]| run(Path::new("."), args, Instant::now()).err().unwrap().to_string();
+        assert_eq!(late(&["-c", "index.sparse=false", "-c", "a.b=c", "diff", "-c"]), "git diff: no time left");
+        assert_eq!(late(&["diff", "-c", "x"]), "git diff: no time left");
+        assert_eq!(late(&[]), "git : no time left");
+    }
+
+    /// git leaves the patterns of a sparse checkout in place when it is
+    /// turned off. All files are checked out then.
+    #[test]
+    fn a_sparse_checkout_that_was_turned_off_is_none() {
+        let pulled = pulled("off");
+        assert!(has_sparse_checkout(&pulled.sparse) && !has_sparse_checkout(&pulled.full));
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "disable"]);
+        assert!(pulled.sparse.join(".git/info/sparse-checkout").is_file());
+        assert!(!has_sparse_checkout(&pulled.sparse));
+        for dir in [&pulled.full, &pulled.sparse] {
+            write(dir, "docs/there.md", "moved by the agent, with an edit\n");
+            git(dir, &["mv", "docs/there.md", "docs/elsewhere.md"]);
+            git(dir, &["mv", "libs/out/y.txt", "libs/out/z.txt"]);
+        }
+        let all = &|_: &str| true;
+        assert_eq!(pulled.change_set(&pulled.sparse, all).unwrap(), pulled.change_set(&pulled.full, all).unwrap());
+        git(&pulled.sparse, &["sparse-checkout", "set", "src"]);
+        assert!(has_sparse_checkout(&pulled.sparse));
+        pulled.remove();
+    }
+
+    /// While nothing was added or deleted outside of the checkout, a file the
+    /// session moves and edits is told as in a full clone, before and after
+    /// the commit. A deleted file has a hash of its own, and changes no other.
+    #[test]
+    fn a_file_moved_in_a_sparse_checkout_is_told_as_in_a_full_clone() {
+        if !told_by_git_2_41() {
+            return;
+        }
+        let mut pulled = pulled("moved-here-by-hand");
+        pulled.base = head(&pulled.full, far()).unwrap().unwrap();
+        let read = |dir: &Path| {
+            let mut changes = pulled.change_set(dir, &|path| path.starts_with("src/")).unwrap();
+            for f in changes.files.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                f.change_hash.clear();
+            }
+            changes.files
+        };
+        for dir in [&pulled.full, &pulled.sparse] {
+            std::fs::remove_file(dir.join("libs/in/x.txt")).unwrap();
+            git(dir, &["mv", "src/new.txt", "src/newer.txt"]);
+            write(dir, "src/newer.txt", &(std::fs::read_to_string(dir.join("src/newer.txt")).unwrap() + "TODO by the agent\n"));
+        }
+        let moved = read(&pulled.sparse);
+        assert_eq!(moved, read(&pulled.full));
+        assert!(moved.iter().any(|f| f.path == "src/newer.txt" && f.status == FileStatus::Renamed && f.lines.len() == 1), "{moved:?}");
+        for dir in [&pulled.full, &pulled.sparse] {
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "moved"]);
+        }
+        let committed = read(&pulled.sparse);
+        assert_eq!(committed, read(&pulled.full));
+        assert!(moved.iter().all(|f| f.status == FileStatus::Untracked || committed.contains(f)), "{committed:?}");
+        pulled.remove();
+    }
+
+    /// More changed files than git is given names for: the patch is of
+    /// everything then, and the files that are not checked out are told as
+    /// before.
+    #[test]
+    fn too_many_files_to_name_change_no_other() {
+        let pulled = pulled("many");
+        pulled.bring_the_objects();
+        let before = pulled.changes(&pulled.sparse, &|_| false).unwrap();
+        for n in 0..=MAX_NAMED_FILES {
+            write(&pulled.sparse, &format!("{n}.txt"), "one\n");
+        }
+        git(&pulled.sparse, &["add", "-A"]);
+        let after = pulled.changes(&pulled.sparse, &|_| false).unwrap();
+        assert_eq!(after.len(), before.len() + MAX_NAMED_FILES + 1);
+        assert!(before.iter().all(|f| f.status == FileStatus::Untracked || after.contains(f)));
+        pulled.remove();
+    }
+
+    /// Checked out later, a file has the hash a full clone gives it.
+    #[test]
+    fn a_file_that_is_checked_out_later_is_told_by_its_patch() {
+        let pulled = pulled("later");
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "add", "docs", "libs"]);
+        let read = |dir: &Path| {
+            let mut changes = pulled.changes(dir, &|_| true).unwrap();
+            for f in changes.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                f.change_hash.clear();
+            }
+            changes
+        };
+        if told_by_git_2_41() {
+            assert_eq!(read(&pulled.sparse), read(&pulled.full));
+        }
+        pulled.remove();
+    }
+
+    /// Steps through random histories in a full clone and in one with a filter
+    /// and a sparse checkout. What is checked out has the same change in both,
+    /// except where git may pair it with a file that is not: then it has the
+    /// same lines on request. The lines asked for change nothing else, no more
+    /// files are counted than in the full clone, and unless there is something
+    /// `parse_raw_diff` does not know, nothing is fetched. The second history
+    /// is read with a sparse index. In the third all files are alike, so that
+    /// git finds a pair for almost every one.
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_checkout_has_the_changes_of_a_full_clone() {
+        let licence: String = (0..12).map(|n| format!("// line {n} of the licence\n")).collect();
+        let (mut compared, mut left_out, mut renames, mut untold) = (0, 0, 0, 0);
+        for (seed, start) in [(0, ""), (1, ""), (2, licence.as_str())] {
+            let origin = repo("git-sparse-random");
+            random_history_of(&origin, seed, 60, start);
+            git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            let url = format!("file://{}", origin.display());
+            let full = temp_dir("git-sparse-random-full");
+            // Not every link of the history can be made on disk.
+            git(&full, &["clone", "-q", "-c", "core.symlinks=false", &url, "."]);
+            let sparse = temp_dir("git-sparse-random-sparse");
+            git(&sparse, &["clone", "-q", "-c", "core.symlinks=false", "--filter=blob:none", "--sparse", &url, "."]);
+            git(&sparse, &["sparse-checkout", "set", if seed % 2 == 0 { "--no-sparse-index" } else { "--sparse-index" }, "src"]);
+            let is_outside = |path: &str| path.contains('/') && !path.starts_with("src/");
+            let missing = || {
+                let out = run(&sparse, &["rev-list", "--objects", "--missing=print", "--all"], far()).unwrap().text();
+                out.lines().filter(|line| line.starts_with('?')).count()
+            };
+            for n in 1..58 {
+                let (from, to) = (format!("origin/main~{n}"), format!("origin/main~{}", n - 1));
+                let step = format!("{seed} {from} {to}");
+                let base = run(&full, &["rev-parse", &from], far()).unwrap().text();
+                for dir in [&full, &sparse] {
+                    git(dir, &["checkout", "-q", "-f", "--detach", &from]);
+                    git(dir, &["checkout", "-q", "-f", "--detach", &to]);
+                    write(dir, "src/by-hand.ts", "one\n");
+                }
+                let raw = run(&full, &[&RAW_ARGS[..], &[&base, "--"]].concat(), far()).unwrap();
+                let known = parse_raw_diff(&raw.stdout).is_some();
+                let change_set = |dir: &Path, want: bool| session_changes_with(dir, &base, None, &|_| true, &|_| want, None, far()).unwrap();
+
+                let before = missing();
+                let without_lines = change_set(&sparse, false);
+                assert!(!known || missing() == before, "{step}: fetched");
+                let mut in_sparse = change_set(&sparse, true);
+                let told = |changes: &ChangeSet| {
+                    changes.files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone(), f.change_hash.clone())).collect::<Vec<_>>()
+                };
+                assert_eq!(told(&without_lines), told(&in_sparse), "{step}");
+
+                let in_full = change_set(&full, true);
+                let may_be_moved = |f: &FileChange| in_sparse.untold_moves > 0 && matches!(f.status, FileStatus::Added | FileStatus::Renamed);
+                let checked_out = |changes: &ChangeSet| {
+                    let mut files = changes.files.clone();
+                    files.retain(|f| !is_outside(&f.path) && (f.status != FileStatus::Deleted || in_sparse.untold_moves == 0));
+                    files.retain(|f| !may_be_moved(f));
+                    // Nothing looks at the content of a deleted file.
+                    for f in files.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                        f.change_hash.clear();
+                        f.binary = false;
+                    }
+                    files
+                };
+                assert_eq!(checked_out(&in_sparse), checked_out(&in_full), "{step}");
+                assert!(in_sparse.files.len() - in_sparse.untold_moves <= in_full.files.len(), "{step}");
+                compared += 1;
+                left_out += usize::from(known && in_sparse.files.iter().any(|f| is_outside(&f.path)));
+                untold += usize::from(in_sparse.untold_moves > 0);
+                renames += checked_out(&in_full).iter().filter(|f| f.old_path.is_some()).count();
+
+                if in_sparse.untold_moves > 0 || in_sparse.lines_left_out {
+                    tell_lines(&sparse, &mut in_sparse, &|_| true, far()).unwrap();
+                }
+                let lines = |changes: &ChangeSet| {
+                    let files = changes.files.iter().filter(|f| !f.lines.is_empty());
+                    files.map(|f| (f.path.clone(), f.lines.clone())).collect::<Vec<_>>()
+                };
+                assert_eq!(lines(&in_sparse), lines(&in_full), "{step}");
+            }
+            for dir in [&origin, &full, &sparse] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        // It says something only where files were left out of the patch.
+        let counts = format!("{compared} compared, {left_out} left out, {untold} with untold moves, {renames} renames");
+        assert!(compared == 171 && left_out >= 90 && untold >= 30 && (renames >= 3 || !told_by_git_2_41()), "{counts}");
+    }
+
+    #[test]
+    fn a_pathspec_names_the_highest_directory_without_the_others() {
+        let of = |paths: &[&str], not: &[&str]| {
+            let owned = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            let specs = pathspecs(&owned(paths), &owned(not))?;
+            Some(specs.iter().map(|s| s.strip_prefix(":(top,literal)").unwrap().to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(of(&["src/a/x", "src/b", "libs/a/x", "libs/a/y"], &["docs/a", "libs/b/x"]).unwrap(), ["libs/a", "src"]);
+        assert_eq!(of(&["src/a", "src/b/c", "x"], &["src/d"]).unwrap(), ["src/a", "src/b", "x"]);
+        assert_eq!(of(&["src/a"], &["src-gen/a"]).unwrap(), ["src"]);
+        assert_eq!(of(&[], &["a"]).unwrap(), [""; 0]);
+        // `a/b` was a directory with one of the others and is a file now.
+        assert_eq!(of(&["a/b"], &["a/b/c"]), None);
+        assert_eq!(of(&["a/b/c"], &["a/b"]).unwrap(), ["a/b/c"]);
+        let many: Vec<String> = (0..=MAX_NAMED_FILES).map(|n| format!("a/{n}/x")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(of(&many, &["a/y"]), None);
+        assert_eq!(of(&many, &["b"]).unwrap(), ["a"]);
+        let long = "x".repeat(MAX_PATHSPEC_BYTES);
+        assert_eq!(of(&[&long], &["b"]), None);
     }
 
     /// The list of the changed files is enough where no rule reads a line:
@@ -4098,6 +6249,121 @@ index 587be6b..0000000
         assert!(!actual.iter().any(|p| p.contains("drop.log") || p.contains("forced_ignored")));
         assert!(!actual.iter().any(|p| p.contains("embedded_repo")));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ignored name is not a new file because the index has files beside
+    /// it, or had some below it.
+    #[test]
+    fn an_ignored_name_is_ignored_where_tracked_files_were() {
+        let dir = repo("git-untracked-names");
+        write(&dir, ".gitignore", "out\nlib/pro/\n*.o\n");
+        write(&dir, "out/kept.txt", "added all the same\n");
+        write(&dir, "src/a.c", "int a;\n");
+        write(&dir, "src/kept.o", "added all the same\n");
+        git(&dir, &["add", "-f", "."]);
+        // A submodule that a pattern matches.
+        git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,lib/pro"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        write(&dir, "lib/pro/inside.txt", "in another repository\n");
+        write(&dir, "src/a.o", "built\n");
+        write(&dir, "src/kept.o", "built\n");
+        write(&dir, "src/new.c", "int b;\n");
+        std::fs::remove_dir_all(dir.join("out")).unwrap();
+        write(&dir, "out", "a file where a folder was\n");
+
+        assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["src/new.c"]);
+        assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["src/new.c"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// git takes a `.gitignore` that is not checked out from the index, also
+    /// when the sparse checkout was turned off by its setting alone.
+    #[test]
+    fn what_a_gitignore_outside_a_sparse_checkout_ignores_is_not_new() {
+        let dir = repo("git-untracked-sparse");
+        write(&dir, "src/a.ts", "a\n");
+        write(&dir, "app/.gitignore", "dist/\n*.o\n");
+        write(&dir, "app/b.ts", "b\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["config", "core.sparseCheckout", "true"]);
+        write(&dir, ".git/info/sparse-checkout", "/src/\n");
+        git(&dir, &["read-tree", "-m", "-u", "HEAD"]);
+        assert!(!dir.join("app").exists());
+        write(&dir, "app/dist/b.js", "built\n");
+        // A folder that is let through is listed again by git; a file is not.
+        write(&dir, "app/c.o", "o\n");
+        write(&dir, "app/new.ts", "n\n");
+
+        for setting in ["true", "1", "false"] {
+            git(&dir, &["config", "core.sparseCheckout", setting]);
+            assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
+            assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both ways to look for new files say the same in a sparse checkout, and
+    /// the one that has git unfold the index is not taken when it is sparse.
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_index_is_searched_by_git() {
+        let dir = repo("git-sparse-index");
+        // On macOS git sets it, and its own search is taken for that alone.
+        git(&dir, &["config", "core.ignorecase", "false"]);
+        write(&dir, ".gitignore", "*.log\n");
+        for i in 0..900 {
+            write(&dir, &format!("app/a-file-with-a-long-name-{i:04}.ts"), "a\n");
+        }
+        for i in 0..20 {
+            write(&dir, &format!("lib/p{i:02}/b.ts"), "b\n");
+            write(&dir, &format!("lib/p{i:02}/.gitignore"), "dist/\n");
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        assert!(should_use_fast_untracked(&dir));
+        git(&dir, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        git(&dir, &["sparse-checkout", "set", "app"]);
+        assert!(!dir.join("lib").exists());
+        let tree = dir.join("../git-sparse-index-tree");
+        let _ = std::fs::remove_dir_all(&tree);
+
+        let is_fast = |dir: &Path, expected: bool, what: &str| {
+            assert_eq!(should_use_fast_untracked(dir), expected, "{what}");
+            let found = untracked_files(dir, far()).unwrap();
+            assert_eq!(found, untracked_files_git(dir, far()).unwrap(), "{what}");
+            assert_eq!(found, untracked_files_indexed(dir, far()).unwrap(), "{what}");
+            found
+        };
+        assert_eq!(is_fast(&dir, false, "as it is"), Vec::<String>::new());
+        for (path, name) in [
+            ("app/new.ts", "in the checkout"),
+            ("app/new.log", "ignored"),
+            ("app/sub/new.ts", "in a new folder"),
+            ("other/new.ts", "in another new folder"),
+            ("lib/p03/new.ts", "outside the checkout"),
+            ("lib/p03/dist/new.js", "ignored by a file that is not checked out"),
+        ] {
+            write(&dir, path, "n\n");
+            is_fast(&dir, false, name);
+        }
+        let new = ["app/new.ts", "app/sub/new.ts", "lib/p03/new.ts", "other/new.ts"];
+        assert_eq!(is_fast(&dir, false, "all of them"), new);
+
+        // Another extension comes after the mark.
+        git(&dir, &["config", "index.threads", "true"]);
+        git(&dir, &["update-index", "--force-write-index"]);
+        assert_eq!(is_fast(&dir, false, "index.threads"), new);
+        git(&dir, &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()]);
+        git(&tree, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        git(&tree, &["sparse-checkout", "set", "app"]);
+        write(&tree, "app/new.ts", "n\n");
+        assert_eq!(is_fast(&tree, false, "a linked worktree"), ["app/new.ts"]);
+
+        git(&dir, &["sparse-checkout", "init", "--cone", "--no-sparse-index"]);
+        assert_eq!(is_fast(&dir, true, "a full index again"), new);
+        std::fs::remove_dir_all(&tree).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

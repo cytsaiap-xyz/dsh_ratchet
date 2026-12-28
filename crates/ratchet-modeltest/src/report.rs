@@ -129,7 +129,7 @@ pub fn duration_text(secs: f64) -> String {
     }
 }
 
-fn status_text(status: RunStatus) -> &'static str {
+pub(crate) fn status_text(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Ok => "ok",
         RunStatus::SetupFailed => "setup_failed",

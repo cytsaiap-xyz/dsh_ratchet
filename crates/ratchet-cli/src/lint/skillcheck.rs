@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 
 use ratchet_core::action;
 use ratchet_core::branch::branches_of;
-use ratchet_core::skill::{Code, Diagnostic, Pos, RuleOrigin, SkillFile, SKILL_FILE_NAME};
+use ratchet_core::skill::{Code, Diagnostic, Pos, SkillFile, SKILL_FILE_NAME};
 use ratchet_core::types::{Level, Rule, RuleSpec};
+use ratchet_io::paths;
 
 use super::prose::{code_spans, col_at, mask_code, LineSense};
-use super::LintFile;
+use super::{rule_line, LintFile};
 
 // ---------------------------------------------------------------------------
 // W109: the name of a skill
@@ -188,6 +189,22 @@ fn denies_commands(rule: &Rule) -> bool {
         && matches!(&rule.spec, RuleSpec::Action(spec) if !spec.matcher.is_path_write() && !spec.matcher.is_path_read() && !spec.matcher.is_tool_match())
 }
 
+/// The rules of a repository that deny commands outright, each with the
+/// place it is written.
+fn denying_rules<'a>(files: &[&'a LintFile], sidecar: &'a [Rule]) -> Vec<(&'a Rule, String)> {
+    let mut rules: Vec<(&Rule, String)> = Vec::new();
+    for file in files {
+        for block in &file.compiled.rules {
+            if denies_commands(&block.rule) {
+                let place = format!("{}:{}", block.origin.file(), rule_line(block));
+                rules.push((&block.rule, place));
+            }
+        }
+    }
+    rules.extend(sidecar.iter().filter(|rule| denies_commands(rule)).map(|rule| (rule, paths::CHECKS_FILE.to_owned())));
+    rules
+}
+
 /// W110: a command the guidance tells the agent to run, which a rule of the
 /// same repository denies. The agent that follows the file is stopped by
 /// the hook, every time.
@@ -198,25 +215,6 @@ fn denies_commands(rule: &Rule) -> bool {
 /// whose lead-in and heading are neutral. "Never run `cargo publish`" and
 /// "the hook blocks `git push --force`" are the rule in prose, not a
 /// conflict with it.
-/// The rules of a repository that deny commands outright, each with the
-/// place it is written.
-fn denying_rules<'a>(files: &[&'a LintFile], sidecar: &'a [Rule]) -> Vec<(&'a Rule, String)> {
-    let mut rules: Vec<(&Rule, String)> = Vec::new();
-    for file in files {
-        for block in &file.compiled.rules {
-            if denies_commands(&block.rule) {
-                let place = match &block.origin {
-                    RuleOrigin::Block { file, line } | RuleOrigin::User { file, line } => format!("{file}:{line}"),
-                    RuleOrigin::Sidecar => ".ratchet/checks.yaml".to_owned(),
-                };
-                rules.push((&block.rule, place));
-            }
-        }
-    }
-    rules.extend(sidecar.iter().filter(|rule| denies_commands(rule)).map(|rule| (rule, ".ratchet/checks.yaml".to_owned())));
-    rules
-}
-
 pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) -> Vec<Diagnostic> {
     let rules = denying_rules(files, sidecar);
     if rules.is_empty() {

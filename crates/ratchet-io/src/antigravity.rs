@@ -41,7 +41,7 @@ use crate::harness::json_store::{
     target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_FILE: &str = ".agents/hooks.json";
@@ -126,11 +126,7 @@ fn hooks_entry_inner(
     force_session_start: bool,
 ) -> Option<(Value, usize)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let flat = |event: HookEventName, timeout: u32| {
         json!([{ "command": command_line(binary, event, stamp), "timeout": timeout }])
     };
@@ -320,13 +316,7 @@ pub fn remove_hooks(root: &Path) -> Result<bool> {
 
 /// [`remove_hooks`] with an explicit state directory.
 pub fn remove_hooks_in(root: &Path, state_dir: &Path) -> Result<bool> {
-    remove_json_file(root, HOOKS_FILE, state_dir, &MARKERS, |old| {
-        if old.get(HOOK_NAME).is_none() {
-            old.clone()
-        } else {
-            apply_entry(old, None)
-        }
-    })
+    remove_json_file(root, HOOKS_FILE, state_dir, &MARKERS, |old| apply_entry(old, None))
 }
 
 /// Ratchet created the hooks file (it did not exist before the first sync),
@@ -348,44 +338,7 @@ pub fn installed_binaries(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::plan_from_bytes;
-    use crate::testutil::{temp_dir, write};
-
-    const ACTION: &str = r#"
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Never use npm." }
-    level: LEVEL
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-"#;
-    const WRITE: &str = r#"
-  - id: no-env
-    kind: action
-    from: { source: AGENTS.md, quote: "Never edit .env files." }
-    level: enforce
-    match: { write: [".env*"] }
-    message: "{{file}} is edited by hand."
-    tests: { match: [".env"], no_match: ["src/env.ts"] }
-"#;
-    const FRESH: &str = r#"
-  - id: tests-fresh
-    kind: freshness
-    from: { source: AGENTS.md, quote: "pnpm test must pass." }
-    level: enforce
-    when: { changed: ["src/**/*.ts"] }
-    require: { commands: ["pnpm test"], accept_scoped: false }
-    message: "Run pnpm test."
-    tests:
-      - { trace: [{ edit: src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
-      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: src/a.ts }, { stop: {} }], expect: fail }
-"#;
-
-    fn plan(rules: &[&str]) -> Plan {
-        let text = format!("ratchet: 1\nchecks:\n{}", rules.concat());
-        plan_from_bytes(text.as_bytes(), &|_| None).unwrap().plan
-    }
+    use crate::testutil::{plan, temp_dir, write, ACTION, FRESH, WRITE};
 
     fn events(entry: &Value) -> Vec<&str> {
         entry.as_object().unwrap().keys().map(String::as_str).collect()
@@ -394,7 +347,7 @@ mod tests {
     #[test]
     fn entry_has_the_verified_shape() {
         let (entry, count) =
-            hooks_entry(&plan(&[&ACTION.replace("LEVEL", "enforce"), WRITE, FRESH]), "/abs/ratchet", "0123456789abcdef").unwrap();
+            hooks_entry(&plan(&[ACTION, WRITE, FRESH]), "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 5);
         let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
         let cmd = |event: &str| format!("{bin} hook {event} --harness antigravity --stamp 0123456789abcdef");
@@ -424,7 +377,7 @@ mod tests {
     fn events_are_registered_only_when_a_rule_needs_them() {
         assert!(hooks_entry(&Plan::default(), "/r", "s").is_none());
         // A shadow command rule is observed too: there is no async flag.
-        let (shadow, _) = hooks_entry(&plan(&[&ACTION.replace("LEVEL", "shadow")]), "/r", "s").unwrap();
+        let (shadow, _) = hooks_entry(&plan(&[&ACTION.replace("level: enforce", "level: shadow")]), "/r", "s").unwrap();
         assert_eq!(events(&shadow), ["PreToolUse"]);
         assert_eq!(shadow["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(shadow["PreToolUse"][0]["matcher"], "run_command");
@@ -451,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_path_with_spaces_or_quotes_is_quoted_for_sh() {
-        let (entry, _) = hooks_entry(&plan(&[&ACTION.replace("LEVEL", "warn")]), "/home/o'neil/my bin/ratchet", "s").unwrap();
+        let (entry, _) = hooks_entry(&plan(&[&ACTION.replace("level: enforce", "level: warn")]), "/home/o'neil/my bin/ratchet", "s").unwrap();
         let command = entry["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
         let expected = if cfg!(windows) {
             "\"/home/o'neil/my bin/ratchet\" hook PreToolUse --harness antigravity --stamp s"
@@ -483,7 +436,7 @@ mod tests {
     #[test]
     fn file_round_trip_is_byte_identical_and_cleans_up_what_it_created() {
         std::env::set_var("RATCHET_STATE_DIR", temp_dir("agy-state"));
-        let p = plan(&[&ACTION.replace("LEVEL", "enforce"), FRESH]);
+        let p = plan(&[ACTION, FRESH]);
 
         // A user's file: other hooks survive, and `off` restores the bytes.
         let root = temp_dir("agy-file");
@@ -537,7 +490,7 @@ mod tests {
 
     #[test]
     fn warn_plan_registers_post_invocation_hook() {
-        let p_warn = plan(&[&ACTION.replace("LEVEL", "warn")]);
+        let p_warn = plan(&[&ACTION.replace("level: enforce", "level: warn")]);
         let (entry, count) = hooks_entry(&p_warn, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 2);
         assert_eq!(events(&entry), ["PreToolUse", "PostInvocation"]);
@@ -547,7 +500,7 @@ mod tests {
             json!([{ "command": format!("{bin} hook PostInvocation --harness antigravity --stamp 0123456789abcdef"), "timeout": 5 }])
         );
 
-        let p_enforce = plan(&[&ACTION.replace("LEVEL", "enforce")]);
+        let p_enforce = plan(&[ACTION]);
         let (entry_enforce, count_enforce) = hooks_entry(&p_enforce, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count_enforce, 1);
         assert_eq!(events(&entry_enforce), ["PreToolUse"]);
@@ -555,7 +508,7 @@ mod tests {
 
     #[test]
     fn shared_hooks_preserve_foreign_keys_and_omit_hardcoded_binaries() {
-        let p = plan(&[&ACTION.replace("LEVEL", "warn"), WRITE, FRESH]);
+        let p = plan(&[&ACTION.replace("level: enforce", "level: warn"), WRITE, FRESH]);
         let root = temp_dir("agy-shared-unit");
         write(&root, HOOKS_FILE, r#"{"mine":{"Stop":[{"command":"true"}]}}"#);
 

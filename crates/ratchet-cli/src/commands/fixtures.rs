@@ -5,6 +5,7 @@ use anyhow::Result;
 use ratchet_core::types::{ArtifactCheck, Expect, Fixtures, Rule, RuleSpec};
 use ratchet_core::{action, artifact, freshness};
 use ratchet_io::paths;
+use ratchet_shell::parse as lex;
 
 use crate::commands::shared::{find_root, load, plural};
 use crate::style::{self, outln};
@@ -16,10 +17,6 @@ pub enum FixtureOutcome {
     /// The check type is not evaluated by this build.
     Skipped(String),
     Ran { total: usize, failures: Vec<String> },
-}
-
-pub(crate) fn lex(s: &str) -> Vec<ratchet_core::types::SimpleCommand> {
-    ratchet_shell::parse(s)
 }
 
 fn action_example_hit(rule: &Rule, spec: &ratchet_core::types::ActionSpec, s: &str) -> bool {
@@ -288,20 +285,10 @@ pub(crate) fn test(json: bool) -> Result<i32> {
     let mut rules_json: Vec<serde_json::Value> = Vec::with_capacity(loaded.plan.rules.len());
 
     for rule in &loaded.plan.rules {
-        match run_fixtures(rule) {
+        let (status, total, failures, reason) = match run_fixtures(rule) {
             FixtureOutcome::None => {
                 without += 1;
-                if json {
-                    rules_json.push(serde_json::json!({
-                        "id": rule.id,
-                        "status": "none",
-                        "total": 0,
-                        "passed": 0,
-                        "failed": 0,
-                        "failures": [],
-                        "reason": "no fixtures (cannot be promoted)",
-                    }));
-                } else {
+                if !json {
                     outln!(
                         "{}  {:width$}  {}",
                         style::styled_pad("none", 4, style::dim),
@@ -309,40 +296,22 @@ pub(crate) fn test(json: bool) -> Result<i32> {
                         style::dim("no fixtures (cannot be promoted)"),
                     );
                 }
+                ("none", 0, Vec::new(), Some("no fixtures (cannot be promoted)".to_owned()))
             }
             FixtureOutcome::Skipped(why) => {
                 without += 1;
-                if json {
-                    rules_json.push(serde_json::json!({
-                        "id": rule.id,
-                        "status": "skip",
-                        "total": 0,
-                        "passed": 0,
-                        "failed": 0,
-                        "failures": [],
-                        "reason": why,
-                    }));
-                } else {
+                if !json {
                     outln!(
                         "{}  {:width$}  {why}",
                         style::styled_pad("skip", 4, style::yellow),
                         rule.id,
                     );
                 }
+                ("skip", 0, Vec::new(), Some(why))
             }
             FixtureOutcome::Ran { total, failures } if failures.is_empty() => {
                 passed += 1;
-                if json {
-                    rules_json.push(serde_json::json!({
-                        "id": rule.id,
-                        "status": "ok",
-                        "total": total,
-                        "passed": total,
-                        "failed": 0,
-                        "failures": [],
-                        "reason": null,
-                    }));
-                } else {
+                if !json {
                     outln!(
                         "{}  {:width$}  {}",
                         style::styled_pad("ok", 4, style::ok),
@@ -350,34 +319,35 @@ pub(crate) fn test(json: bool) -> Result<i32> {
                         plural(total, "fixture", "fixtures"),
                     );
                 }
+                ("ok", total, failures, None)
             }
             FixtureOutcome::Ran { total, failures } => {
                 failed += 1;
-                let failed_count = failures.len();
-                let passed_count = total.saturating_sub(failed_count);
-                if json {
-                    rules_json.push(serde_json::json!({
-                        "id": rule.id,
-                        "status": "fail",
-                        "total": total,
-                        "passed": passed_count,
-                        "failed": failed_count,
-                        "failures": failures,
-                        "reason": null,
-                    }));
-                } else {
+                if !json {
                     outln!(
                         "{}  {:width$}  {} of {} failed",
                         style::styled_pad("FAIL", 4, style::err),
                         rule.id,
-                        failed_count,
+                        failures.len(),
                         plural(total, "fixture", "fixtures"),
                     );
-                    for f in failures {
-                        outln!("      {}", style::red(&f));
+                    for f in &failures {
+                        outln!("      {}", style::red(f));
                     }
                 }
+                ("fail", total, failures, None)
             }
+        };
+        if json {
+            rules_json.push(serde_json::json!({
+                "id": rule.id,
+                "status": status,
+                "total": total,
+                "passed": total.saturating_sub(failures.len()),
+                "failed": failures.len(),
+                "failures": failures,
+                "reason": reason,
+            }));
         }
     }
 

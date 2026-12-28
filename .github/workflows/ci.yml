@@ -77,6 +77,8 @@ jobs:
           RATCHET_DEADLINE_SCALE: "20"
         run: cargo test ${{ matrix.args }} --locked --no-fail-fast
 
+  # The Mac here has an Intel chip, as in the release workflow: GitHub often
+  # has no runner with an Apple chip free. The tests above run on one.
   binary:
     name: Release binary (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -84,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -92,6 +94,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin' || '' }}
 
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -100,6 +103,15 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      # macOS does not start an unsigned program on an Apple chip. The linker
+      # signs it, and the release workflow builds it on such a Mac as well.
+      - name: The binary for Apple chips is built and signed (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          test "$(lipo -archs target/aarch64-apple-darwin/release/ratchet)" = arm64
+          codesign --verify --strict --verbose target/aarch64-apple-darwin/release/ratchet
 
       - name: The release binary starts (Windows)
         if: runner.os == 'Windows'

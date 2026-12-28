@@ -52,7 +52,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::harness::json_store::{
-    find_nested_binaries, find_nested_stamp, read_json_object, remove_json_file,
+    find_nested_binaries, find_nested_stamp, insert_event_entries, read_json_object, remove_json_file,
     shared_json_file_differs, strip_nested_handlers, sync_json_file, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::{git, paths, state};
@@ -180,6 +180,14 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
     handlers
 }
 
+/// True when `specs` has a handler for `event`: any one, or one whose matcher
+/// is in `tools` when that is not empty.
+pub(crate) fn has_handler(specs: &[HandlerSpec], event: HookEventName, tools: &[&str]) -> bool {
+    specs
+        .iter()
+        .any(|h| h.event == event && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m))))
+}
+
 /// Structural 16-hex stamp of the hook configuration required by `plan`.
 ///
 /// Covers the canonical `handlers_for(plan)` (events, matchers, `if` filters,
@@ -276,47 +284,25 @@ fn handler_pattern(spec: &HandlerSpec) -> Option<String> {
     (!inner.is_empty()).then(|| inner.to_owned())
 }
 
-fn handler_json(spec: &HandlerSpec, binary: &str, stamp: &str) -> Value {
+/// The handler for a local block (`binary` with an `args` array) or, without
+/// a `binary`, for a team-shared one (one wrapper command).
+fn handler_json(spec: &HandlerSpec, binary: Option<&str>, stamp: &str) -> Value {
+    let pattern = handler_pattern(spec);
+    let mut args = vec!["hook", spec.event.as_str(), "--stamp", stamp];
+    if let Some(pattern) = &pattern {
+        args.extend(["--pattern", pattern]);
+    }
+    if spec.is_async {
+        args.push("--async");
+    }
     let mut h = Map::new();
     h.insert("type".into(), json!("command"));
-    h.insert("command".into(), json!(binary));
-    let mut args = vec![json!("hook"), json!(spec.event.as_str()), json!("--stamp"), json!(stamp)];
-    if let Some(pattern) = handler_pattern(spec) {
-        args.push(json!("--pattern"));
-        args.push(json!(pattern));
+    if let Some(binary) = binary {
+        h.insert("command".into(), json!(binary));
+        h.insert("args".into(), json!(args));
+    } else {
+        h.insert("command".into(), json!(shared_hook_command(&args)));
     }
-    if spec.is_async {
-        args.push(json!("--async"));
-    }
-    h.insert("args".into(), Value::Array(args));
-    if let Some(filter) = &spec.if_filter {
-        h.insert("if".into(), json!(filter));
-    }
-    h.insert("timeout".into(), json!(spec.timeout_secs));
-    if spec.is_async {
-        h.insert("async".into(), json!(true));
-    }
-    Value::Object(h)
-}
-
-fn shared_handler_json(spec: &HandlerSpec, stamp: &str) -> Value {
-    let mut h = Map::new();
-    h.insert("type".into(), json!("command"));
-    let mut args: Vec<String> = vec![
-        "hook".into(),
-        spec.event.as_str().into(),
-        "--stamp".into(),
-        stamp.into(),
-    ];
-    if let Some(pattern) = handler_pattern(spec) {
-        args.push("--pattern".into());
-        args.push(pattern);
-    }
-    if spec.is_async {
-        args.push("--async".into());
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    h.insert("command".into(), json!(shared_hook_command(&arg_refs)));
     if let Some(filter) = &spec.if_filter {
         h.insert("if".into(), json!(filter));
     }
@@ -346,17 +332,7 @@ fn written_counts(handlers: &[HandlerSpec]) -> (usize, usize) {
     (total, sync_count)
 }
 
-fn apply_hooks_with(
-    mut out: Value,
-    handlers: &[HandlerSpec],
-    build: impl Fn(&HandlerSpec) -> Value,
-) -> Value {
-    if handlers.is_empty() {
-        return out;
-    }
-    if !out.is_object() {
-        out = Value::Object(Map::new());
-    }
+fn apply_hooks_with(settings: Value, handlers: &[HandlerSpec], binary: Option<&str>, stamp: &str) -> Value {
     // One entry of Ratchet's own per (event, matcher), after foreign ones.
     let mut groups: BTreeMap<(HookEventName, Option<&str>), Vec<&HandlerSpec>> = BTreeMap::new();
     for spec in handlers {
@@ -365,13 +341,7 @@ fn apply_hooks_with(
             groups.entry((spec.event, Some(POWERSHELL_TOOL))).or_default().push(spec);
         }
     }
-    let Some(root) = out.as_object_mut() else { return out };
-    let hooks = root.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
-    if !hooks.is_object() {
-        // A malformed `hooks` value cannot hold handlers; replace it.
-        *hooks = Value::Object(Map::new());
-    }
-    let Some(hooks) = hooks.as_object_mut() else { return out };
+    let mut entries = Vec::new();
     for ((event, matcher), mut specs) in groups {
         specs.sort_unstable();
         specs.dedup();
@@ -379,21 +349,11 @@ fn apply_hooks_with(
         if let Some(m) = matcher {
             entry.insert("matcher".into(), json!(m));
         }
-        let list: Vec<Value> = specs.iter().map(|s| build(s)).collect();
+        let list: Vec<Value> = specs.iter().map(|s| handler_json(s, binary, stamp)).collect();
         entry.insert("hooks".into(), Value::Array(list));
-        let slot = hooks.entry(event.as_str()).or_insert_with(|| Value::Array(Vec::new()));
-        if !slot.is_array() {
-            *slot = Value::Array(Vec::new());
-        }
-        if let Some(entries) = slot.as_array_mut() {
-            entries.push(Value::Object(entry));
-        }
+        entries.push((event.as_str(), Value::Object(entry)));
     }
-    out
-}
-
-fn strip_hooks_with(settings: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
-    strip_nested_handlers(settings, predicate)
+    insert_event_entries(settings, entries, false)
 }
 
 /// Pure: returns `settings` (the parsed file, or `{}`) with Ratchet's
@@ -406,7 +366,7 @@ pub fn apply_hooks_block(
     stamp: &str,
 ) -> serde_json::Value {
     let stripped = strip_hooks_block(settings);
-    apply_hooks_with(stripped, handlers, |s| handler_json(s, binary, stamp))
+    apply_hooks_with(stripped, handlers, Some(binary), stamp)
 }
 
 /// Pure: returns `settings` with team-shared Ratchet handlers (using
@@ -417,17 +377,17 @@ pub fn apply_shared_hooks_block(
     stamp: &str,
 ) -> serde_json::Value {
     let stripped = strip_shared_hooks_block(settings);
-    apply_hooks_with(stripped, handlers, |s| shared_handler_json(s, stamp))
+    apply_hooks_with(stripped, handlers, None, stamp)
 }
 
 /// Pure: returns `settings` without any local Ratchet handler.
 pub fn strip_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
-    strip_hooks_with(settings, is_ratchet_handler)
+    strip_nested_handlers(settings, is_ratchet_handler)
 }
 
 /// Pure: returns `settings` without any Ratchet handler (local or shared).
 pub fn strip_shared_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
-    strip_hooks_with(settings, |h| is_shared_ratchet_handler(h) || is_ratchet_handler(h))
+    strip_nested_handlers(settings, |h| is_shared_ratchet_handler(h) || is_ratchet_handler(h))
 }
 
 /// Pure: the stamp of the first Ratchet handler found, if any.

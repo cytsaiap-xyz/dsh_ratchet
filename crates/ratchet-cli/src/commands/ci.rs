@@ -23,9 +23,11 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// and `RATCHET_REQUIRE_ATTESTATION` fails the step when the check could not
 /// be made, where the installer would otherwise go on with the checksum
 /// alone. The installer is downloaded to a file and then run, so a failed
-/// download fails the step (`bash -e` has no pipefail). `check --ci` compares
-/// against a pull request's base, so it only runs for pull requests, and it
-/// never fetches. The checkout brings the merge commit of the pull request
+/// download fails the step (`bash -e` has no pipefail). A connection that
+/// stalls is given up: that download and the ones the installer makes have
+/// limits of their own, and `timeout-minutes` is for the rest of the step
+/// (`gh`). `check --ci` compares against a pull request's base, so it only
+/// runs for pull requests, and it never fetches. The checkout brings the merge commit of the pull request
 /// and its parents (`fetch-depth: 2`), and `ratchet ci fetch` what the check
 /// needs besides: see `ci_fetch`. The checkout keeps the job's token out of
 /// the workspace's git config (`persist-credentials: false`), so the step
@@ -64,6 +66,7 @@ jobs:
       # `ratchet` the runner has. `gh` verifies the build provenance of the
       # archive with the job's token, and the step fails if it cannot.
       - name: Install ratchet
+        timeout-minutes: 10
         env:
           RATCHET_VERSION: v",
     env!("CARGO_PKG_VERSION"),
@@ -72,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           export RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"
-          curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
+          curl -fsSL --max-time 60 --retry 3 \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
           sh \"$RUNNER_TEMP/install-ratchet.sh\"
           echo \"$RATCHET_INSTALL_DIR\" >> \"$GITHUB_PATH\"
           \"$RATCHET_INSTALL_DIR/ratchet\" --version
@@ -375,7 +378,8 @@ pub(crate) fn lint_cmd(
     no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, format, strict, root, show_all_prose: all, no_baseline });
+        let options = crate::lint::LintOptions { paths, json: format.is_document(), strict, root, no_baseline };
+        return crate::lint::run_with_options(&options, format, all);
     }
     // A fix prints what it changed before the report; a SARIF document or
     // a run of annotations has no place for that.

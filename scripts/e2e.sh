@@ -1313,11 +1313,10 @@ expect_contains "doctor --fix --json lists fixes_applied" '"re-syncedharnesshook
 # ---------------------------------------------------------------------------
 echo "== v3 UX: Codex & Cursor harnesses, setup, lint --fix --rules, propose --stdin, try"
 repo10="$work/repo10"
-mkdir -p "$repo10/.codex" "$repo10/scripts"
+mkdir -p "$repo10/.codex"
 (cd "$repo10" && git init -q -b main)
 printf '{"name":"v3demo","scripts":{"test":"vitest run"}}\n' > "$repo10/package.json"
 printf 'lockfileVersion: "9.0"\n' > "$repo10/pnpm-lock.yaml"
-printf '#!/bin/sh\n' > "$repo10/scripts/build.sh"
 cat > "$repo10/.cursorrules" <<'EOF'
 Always use pnpm. Never run npm, npx or yarn.
 Never commit with --no-verify.
@@ -1521,6 +1520,33 @@ expect_contains "opencode deny emits decision:deny" '"decision":"deny"' "$out"
 out="$(printf '{"sessionID":"oc1","cwd":"%s","tool":"bash","args":{"command":"pnpm add zod"}}' "$repo13" | (cd "$repo13" && "$bin" hook tool.execute.before --harness opencode) 2>"$work/stderr")"; code=$?
 expect_code "opencode tool.execute.before allow exits 0" 0 "$code" "$out"
 expect_contains "opencode allow emits decision:allow" '"decision":"allow"' "$out"
+
+# The plugin itself, loaded the way OpenCode 1 and OpenCode 2 load it. Needs a
+# node that reads TypeScript (22.18 or later).
+if node -e 'process.exit(process.features.typescript ? 0 : 1)' 2>/dev/null; then
+  cat > "$work/opencode-host.mjs" <<'EOF'
+import { pathToFileURL } from "node:url";
+const [file, directory] = process.argv.slice(2);
+const plugin = (await import(pathToFileURL(file).href)).default;
+const verdict = (run) => run.then(() => "allowed", (e) => (e.message.includes("pnpm-only") ? "denied" : `error ${e.message}`));
+const v1 = await plugin.server({ directory });
+const one = (command) => v1["tool.execute.before"]({ tool: "bash", sessionID: "host1", callID: command }, { args: { command } });
+const hooks = {};
+await plugin.setup({ location: { directory }, tool: { hook: async (name, run) => { hooks[name] = run; } } });
+const two = (command) => hooks["execute.before"]({ tool: "shell", sessionID: "host2", id: command, input: { command } });
+for (const [name, call] of [["one", one], ["two", two]]) {
+  console.log(name, await verdict(call("npm install zod")), await verdict(call("pnpm add zod")));
+}
+console.log(plugin.id, Object.keys(v1).join(), Object.keys(hooks).join());
+EOF
+  o="$(cd "$work" && node "$work/opencode-host.mjs" "$repo13/.opencode/plugins/ratchet.ts" "$repo13" 2>&1)"; c=$?
+  expect_code "the OpenCode plugin loads" 0 "$c" "$o"
+  expect_contains "OpenCode 1 interface: npm denied, pnpm allowed" "one denied allowed" "$o"
+  expect_contains "OpenCode 2 interface: npm denied, pnpm allowed" "two denied allowed" "$o"
+  expect_contains "OpenCode plugin hooks" "ratchet tool.execute.before,tool.execute.after execute.before,execute.after" "$o"
+else
+  echo "skip  the OpenCode plugin under node (no node that reads TypeScript)"
+fi
 
 # Windsurf hook (pre_run_command deny -> exit 2 + stderr; allow -> exit 0)
 out="$(printf '{"agent_action_name":"pre_run_command","trajectory_id":"ws1","tool_info":{"command_line":"npm install zod","cwd":"%s"}}' "$repo13" | (cd "$repo13" && "$bin" hook pre_run_command --harness windsurf) 2>"$work/stderr")"; code=$?; err="$(cat "$work/stderr")"

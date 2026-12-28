@@ -6,17 +6,18 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
-    PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
-    StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
+    ArtifactCheck, ChangeSet, EventKind, FileStatus, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, Plan,
+    PostToolUseFailureInput, PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState,
+    SimpleCommand, StopInput, StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
 use ratchet_core::{artifact, freshness, render};
 use ratchet_io::{git, state};
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cmd_runner::evaluate_artifact_commands;
-use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output, Ctx};
+use crate::runtime::{answered, arm_watchdog_if_needed, log_event, log_findings, user_output, Ctx};
 
 /// Key an adapter sets to `true` on the translated `tool_response` when the
 /// harness reported neither an error nor an exit status for a shell call.
@@ -58,7 +59,7 @@ fn ensure_record(
     }
     let record = SessionRecord {
         session_id: session_id.to_owned(),
-        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        base: answered(git::head(ctx.root, ctx.deadline))?.unwrap_or_default(),
         started_at: state::now_secs(),
         started_at_ms: state::now_millis(),
         late: true,
@@ -82,13 +83,36 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
     let (started_at, started_at_ms) = (state::now_secs(), state::now_millis());
     let record = SessionRecord {
         session_id: session_id.clone(),
-        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        base: answered(git::head(ctx.root, ctx.deadline))?.unwrap_or_default(),
         started_at,
         started_at_ms,
         late: false,
     };
     state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record))?;
     Ok(user_output(ctx, session_id, Vec::new()))
+}
+
+/// The files a finish rule covers. A test run is recorded with the digest of
+/// each rule's files, and a gate and Stop hold it against their own. All of
+/// them read the content of these files, so an untracked one hashes alike in
+/// every call. One that no rule covers is in none of these digests, and is not
+/// read when it is large.
+fn finish_scopes(plan: &Plan) -> Vec<artifact::ScopeMatcher> {
+    plan.rules_of(Kind::Freshness).filter_map(|r| r.freshness()).map(|spec| artifact::ScopeMatcher::new(&spec.changed, &[])).collect()
+}
+
+/// The files whose content decides something at Stop: those of the finish
+/// rules and of the artifact rules. `None` is every file: a `command:` check
+/// may read any of them, whatever its scope, and runs again when one changed.
+fn stop_scopes(plan: &Plan) -> Option<Vec<artifact::ScopeMatcher>> {
+    let mut scopes = finish_scopes(plan);
+    for rule in plan.rules_of(Kind::Artifact) {
+        if matches!(rule.artifact(), Some(ArtifactCheck::Command(_))) {
+            return None;
+        }
+        scopes.push(artifact::ScopeMatcher::from_scope(&rule.scope));
+    }
+    Some(scopes)
 }
 
 /// Full Bash `tool_response`, deserialized ONLY for masked test runs.
@@ -98,15 +122,29 @@ struct BashToolResponse {
     stdout: String,
     #[serde(default)]
     stderr: String,
-    #[serde(default)]
-    interrupted: bool,
 }
 
-/// Zero-alloc `interrupted` extractor for unmasked test runs (skips `stdout`/`stderr`).
+/// How a call ended, read for every test run (skips `stdout` and `stderr`).
 #[derive(Debug, Default, Deserialize)]
-struct BashInterruptedOnly {
+struct BashEnd {
     #[serde(default)]
     interrupted: bool,
+    /// There when the command still runs: the harness moved it to the
+    /// background, at its timeout or because the user asked for it.
+    #[serde(default, rename = "backgroundTaskId")]
+    background_task: Option<IgnoredAny>,
+}
+
+impl BashEnd {
+    fn of(response: &PostResponse<'_>) -> BashEnd {
+        match response {
+            PostResponse::Raw(raw) => raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default(),
+            PostResponse::Value(value) => BashEnd {
+                interrupted: value.and_then(|v| v.get("interrupted")).and_then(Value::as_bool).unwrap_or(false),
+                background_task: value.and_then(|v| v.get("backgroundTaskId")).filter(|id| !id.is_null()).map(|_| IgnoredAny),
+            },
+        }
+    }
 }
 
 /// Evidence for one finished Bash call, when it ran a test command of a
@@ -142,9 +180,6 @@ pub(crate) fn record_evidence(
         .filter_map(|r| r.freshness())
         .flat_map(|f| f.commands.iter().cloned())
         .collect();
-    if families.is_empty() {
-        return Ok(HookOutput::silent());
-    }
     // `cargo() { :; }; cargo test` runs a function, not the tests.
     if freshness::redefines_family_program(&command, &families) {
         return Ok(HookOutput::silent());
@@ -157,6 +192,13 @@ pub(crate) fn record_evidence(
     let Some(primary_run) = freshness::classify_test_run(&commands, &families) else {
         return Ok(HookOutput::silent());
     };
+
+    // Nor is one done that the harness moved to the background: it has no
+    // result yet, whatever the answer says.
+    let end = if failure { BashEnd::default() } else { BashEnd::of(&response) };
+    if end.background_task.is_some() {
+        return Ok(HookOutput::silent());
+    }
 
     // About to spawn git: arm the deferred watchdog now.
     arm_watchdog_if_needed(ctx.arm_watchdog(), event, ctx.harness, ctx.started());
@@ -186,18 +228,16 @@ pub(crate) fn record_evidence(
                     .is_some_and(|run| run.masked && !run.may_not_run)
             }));
 
-    let (success, stdout, stderr) = if failure {
-        (false, String::new(), String::new())
-    } else if needs_streams {
+    let success = !failure && !end.interrupted;
+    let (stdout, stderr) = if needs_streams {
         match response {
             PostResponse::Raw(raw_response) => {
                 let parsed = raw_response
                     .and_then(|raw| serde_json::from_str::<BashToolResponse>(raw.get()).ok())
                     .unwrap_or_default();
-                (!parsed.interrupted, parsed.stdout, parsed.stderr)
+                (parsed.stdout, parsed.stderr)
             }
             PostResponse::Value(Some(val)) => {
-                let interrupted = val.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
                 // A harness without an exit status may name its text `output`.
                 let out = val
                     .get("stdout")
@@ -205,30 +245,21 @@ pub(crate) fn record_evidence(
                     .or_else(|| val.get("output").and_then(Value::as_str).filter(|_| exit_unknown))
                     .unwrap_or("")
                     .to_owned();
-                let err = val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned();
-                (!interrupted, out, err)
+                (out, val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned())
             }
-            PostResponse::Value(None) => (true, String::new(), String::new()),
+            PostResponse::Value(None) => (String::new(), String::new()),
         }
     } else {
-        // Unmasked test run: skip stdout/stderr zero-alloc; only check `interrupted`.
-        let interrupted = match response {
-            PostResponse::Raw(raw_response) => raw_response
-                .and_then(|raw| serde_json::from_str::<BashInterruptedOnly>(raw.get()).ok())
-                .is_some_and(|r| r.interrupted),
-            PostResponse::Value(Some(val)) => {
-                val.get("interrupted").and_then(Value::as_bool).unwrap_or(false)
-            }
-            PostResponse::Value(None) => false,
-        };
-        (!interrupted, String::new(), String::new())
+        (String::new(), String::new())
     };
     let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
     let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
 
     let mut session = state::load_session_for_call(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
-    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), ctx.deadline)?;
+    let covered = finish_scopes(ctx.plan);
+    let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
+    let changes = answered(git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), ctx.deadline))?;
     let captured = candidate
         .filter(|(_, digest)| {
             ctx.plan
@@ -346,11 +377,11 @@ fn rebaseline(ctx: &Ctx<'_>, session_id: &str, base: &str, deadline: Instant) ->
     if base.is_empty() {
         return Ok(None);
     }
-    let head = git::head(ctx.root, deadline)?.unwrap_or_default();
+    let head = answered(git::head(ctx.root, deadline))?.unwrap_or_default();
     if head.is_empty()
         || base == head
-        || git::is_ancestor(ctx.root, base, &head, deadline)?
-        || git::rewritten_from(ctx.root, base, &head, deadline)?
+        || answered(git::is_ancestor(ctx.root, base, &head, deadline))?
+        || answered(git::rewritten_from(ctx.root, base, &head, deadline))?
     {
         return Ok(None);
     }
@@ -381,8 +412,10 @@ pub(crate) fn gated_findings(
     let judged: anyhow::Result<Vec<Finding>> = (|| {
         let mut session = state::load_session(ctx.state_dir, session_id)?;
         let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
+        let covered = finish_scopes(ctx.plan);
+        let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
         let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
-            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), deadline)?;
+            let changes = answered(git::session_changes_with(ctx.root, base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), deadline))?;
             Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
         };
         // The runs so far were recorded against this base, so a run after a
@@ -409,9 +442,53 @@ pub(crate) fn gated_findings(
     }
 }
 
+/// The findings of the artifact rules in `judged`, commands aside, and why
+/// they are not final, if they are not. `judged` is `changes`, or the files of
+/// the session among them.
+///
+/// git is asked for more lines where a rule reads those of a file that is not
+/// checked out, and where a line of an added file is a finding and the file
+/// may have been moved: then only some of its lines are new. Only then, as it
+/// may have to fetch files for the answer. Without one, all that was found
+/// before stands, except that a line which may be an old one does not block.
+fn artifact_findings(
+    ctx: &Ctx<'_>,
+    changes: &ChangeSet,
+    judged: &ChangeSet,
+    want_lines: git::WantLines<'_>,
+    asked_before: bool,
+) -> anyhow::Result<(Vec<Finding>, Option<String>)> {
+    let mut found = artifact::evaluate_artifacts(ctx.plan, judged);
+    let added = |path: &str| judged.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
+    let may_be_old = |f: &Finding| changes.untold_moves > 0 && f.line.is_some() && f.path.as_deref().is_some_and(added);
+    if !changes.lines_left_out && !found.iter().any(may_be_old) {
+        return Ok((found, None));
+    }
+    let mut told = changes.clone();
+    let deadline = if asked_before { ctx.deadline } else { crate::runtime::fetch_deadline(ctx) };
+    match answered(git::tell_lines(ctx.root, &mut told, want_lines, deadline)) {
+        Ok(()) => {
+            if judged.files.len() < changes.files.len() {
+                told.files.retain(|f| !f.pre_session);
+            }
+            Ok((artifact::evaluate_artifacts(ctx.plan, &told), None))
+        }
+        Err(e) if ctx.plan.has_fail_closed() => Err(e),
+        Err(e) => {
+            for f in found.iter_mut().filter(|f| may_be_old(f)) {
+                f.level = f.level.min(Level::Warn);
+                f.heuristic = true;
+            }
+            Ok((found, Some(format!("{e:#}"))))
+        }
+    }
+}
+
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
-/// last Stop's and nothing blocked, evaluates artifact and freshness rules,
+/// last Stop's and it left nothing open, evaluates artifact and freshness
+/// rules (a warn command check whose line was shown for these same changes and
+/// this same HEAD is not run again, see `evaluate_artifact_commands`),
 /// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
 /// (plus `Warned` entries), and returns the block (exit 2, stderr), the
 /// user lines (`systemMessage`), or silence. More than
@@ -460,23 +537,29 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         .map(|r| artifact::ScopeMatcher::from_scope(&r.scope))
         .collect();
     let want_lines = |path: &str| line_scopes.iter().any(|scope| scope.matches(path));
-    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_lines, Some(ctx.state_dir), ctx.deadline)?;
+    let covered = stop_scopes(ctx.plan);
+    let want_content = |path: &str| covered.as_ref().is_none_or(|scopes| scopes.iter().any(|scope| scope.matches(path)));
+    let changes = answered(git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_content, &want_lines, Some(ctx.state_dir), ctx.deadline))?;
     // Freshness rules need only paths and change hashes, so they are
     // decided over any number of files. Artifact rules read lines and run
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
     // session's own files (work older than the session only ever warns),
     // and past the cap on those too they are skipped with one line.
+    // A moved file is one change, also where it could not be told.
     let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    let within_cap = |files: usize| files.saturating_sub(changes.untold_moves) <= cap;
     let session_files;
-    let artifact_changes = if changes.files.len() <= cap {
+    let artifact_changes = if within_cap(changes.files.len()) {
         Some(&changes)
     } else {
-        session_files = ratchet_core::types::ChangeSet {
+        session_files = ChangeSet {
             base: changes.base.clone(),
             head: changes.head.clone(),
             files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+            untold_moves: changes.untold_moves,
+            lines_left_out: changes.lines_left_out,
         };
-        (session_files.files.len() <= cap).then_some(&session_files)
+        within_cap(session_files.files.len()).then_some(&session_files)
     };
     if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
@@ -505,10 +588,31 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // Open at the last Stop on these same changes, and the user has been told.
+    // A commit leaves the digest as it is, but a check may ask about it
+    // (`git diff --quiet HEAD`), so HEAD must be the same too.
+    let shown: BTreeSet<&str> = match session.stops.last() {
+        Some(last) if same_digest && last.head == changes.head => {
+            last.rule_ids.iter().filter(|id| session.warned.contains(*id)).map(String::as_str).collect()
+        }
+        _ => BTreeSet::new(),
+    };
     let mut findings = Vec::new();
+    let mut not_repeated = Vec::new();
+    let mut is_final = true;
     if let Some(artifact_changes) = artifact_changes {
-        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
-        findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
+        // The long wait for a fetch is for once in a session.
+        let asked_before = session.warned.contains("deferral-logged:lines-to-fetch");
+        let (found, open) = artifact_findings(ctx, &changes, artifact_changes, &want_lines, asked_before)?;
+        findings.extend(found);
+        if let Some(reason) = open {
+            is_final = false;
+            let what = "lines of files that git could not fetch";
+            defer_once(ctx, session_id, &session, "lines-to-fetch", what, &reason, ci_checks, &mut notices);
+        }
+        let (failed, skipped) = evaluate_artifact_commands(ctx, session_id, artifact_changes, &shown);
+        findings.extend(failed);
+        not_repeated = skipped;
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
     ratchet_core::types::sort_findings(&mut findings);
@@ -614,13 +718,12 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     let blocked = matches!(decision.outcome, StopOutcome::Block { .. });
 
     // Hits are recorded once per digest, plus the findings of a block.
-    for finding in &findings {
-        if !same_digest || (blocked && finding.level == Level::Enforce) {
-            log_finding(ctx, session_id, HookEventName::Stop, finding);
-        }
-    }
+    let recorded = findings.iter().filter(|f| !same_digest || (blocked && f.level == Level::Enforce));
+    log_findings(ctx, session_id, HookEventName::Stop, recorded);
 
-    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).collect();
+    // A check that was not repeated stays open: its last answer stands
+    // until something changes.
+    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).chain(not_repeated).collect();
     // The record carries the block key. If it cannot be written, the same
     // findings could block again, so the error fails open instead.
     state::append_session(
@@ -628,12 +731,14 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         session_id,
         &SessionEntry::Stop(StopRecord {
             ts: state::now_secs(),
-            digest: digest.clone(),
+            // Without a digest the next Stop looks again, changes or not.
+            digest: if is_final { digest.clone() } else { String::new() },
             rule_ids: rule_ids.into_iter().collect(),
             blocked,
             block_key: decision.block_key.clone(),
             block_keys: decision.block_keys.clone(),
             continued: input.stop_hook_active,
+            head: changes.head.clone(),
         }),
     )?;
     if blocked {

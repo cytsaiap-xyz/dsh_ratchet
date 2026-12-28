@@ -912,35 +912,39 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
                 i = next;
             }
             b'`' => {
-                let mut inner: Vec<u8> = Vec::new();
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < b.len() {
-                    match b[j] {
-                        b'\\' if matches!(b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
-                            inner.push(b[j + 1]);
-                            j += 2;
-                        }
-                        b'`' => {
-                            closed = true;
-                            break;
-                        }
-                        c => {
-                            inner.push(c);
-                            j += 1;
-                        }
-                    }
-                }
-                if !closed {
-                    opaque.insert(Opaque::Unterminated);
-                }
-                subs.push(lossy(inner));
-                i = j + 1;
+                let (inner, end) = backtick_script(b, i + 1, opaque);
+                subs.push(inner);
+                i = end + 1;
             }
             _ => i += 1,
         }
     }
     subs
+}
+
+/// The script of the backticks that open before `from`, and where they
+/// close. A backslash escapes a backtick, itself and `$` in it.
+fn backtick_script(b: &[u8], from: usize, opaque: &mut BTreeSet<Opaque>) -> (String, usize) {
+    let mut inner: Vec<u8> = Vec::new();
+    let mut j = from;
+    loop {
+        match b.get(j) {
+            None => {
+                opaque.insert(Opaque::Unterminated);
+                break;
+            }
+            Some(b'\\') if matches!(b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
+                inner.push(b[j + 1]);
+                j += 2;
+            }
+            Some(b'`') => break,
+            Some(c) => {
+                inner.push(*c);
+                j += 1;
+            }
+        }
+    }
+    (lossy(inner), j)
 }
 
 /// The bytes bash 5 makes of the text between `$'` and its closing quote,
@@ -1368,37 +1372,18 @@ impl<'a> Tokenizer<'a> {
                         // Arithmetic expansion `$(( ... ))`: not a command
                         // substitution, so do not emit arithmetic operands as
                         // fake commands.
-                        let inner = self.slice(i + 3, end);
-                        self.raw_dynamic(i, end + 2);
-                        if inner.contains("$(") || inner.contains('`') {
-                            self.word().subs.push(inner.to_owned());
-                        }
-                        self.i = end + 2;
+                        self.expansion(i + 3, end, end + 2);
                         return;
                     }
                 }
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
-                if !ok {
-                    self.opaque.insert(Opaque::Unterminated);
-                }
-                let inner = self.slice(i + 2, end).to_owned();
-                self.raw_dynamic(i, end + 1);
-                self.word().subs.push(inner);
-                self.i = (end + 1).min(self.b.len());
+                self.substitution();
             }
             Some(b'{') => {
                 let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
-                let inner = self.slice(i + 2, end);
-                // `${x:-$(cmd)}`: lex the body so the substitution is seen.
-                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
-                self.raw_dynamic(i, end + 1);
-                if let Some(sub) = sub {
-                    self.word().subs.push(sub);
-                }
-                self.i = (end + 1).min(self.b.len());
+                self.expansion(i + 2, end, end + 1);
             }
             Some(b'\'') if !in_dq => self.ansi_c(),
             Some(b'"') if !in_dq => self.i += 1,
@@ -1424,36 +1409,25 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn backtick(&mut self) {
-        let start = self.i + 1;
-        let mut j = start;
-        let mut inner: Vec<u8> = Vec::new();
-        let mut closed = false;
-        while j < self.b.len() {
-            match self.b[j] {
-                b'\\' if matches!(self.b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
-                    inner.push(self.b[j + 1]);
-                    j += 2;
-                }
-                b'`' => {
-                    closed = true;
-                    break;
-                }
-                c => {
-                    inner.push(c);
-                    j += 1;
-                }
-            }
-        }
-        if !closed {
-            self.opaque.insert(Opaque::Unterminated);
-        }
-        self.raw_dynamic(self.i, j + 1);
-        self.word().subs.push(lossy(inner));
-        self.i = (j + 1).min(self.b.len());
+        let (inner, end) = backtick_script(self.b, self.i + 1, self.opaque);
+        self.raw_dynamic(self.i, end + 1);
+        self.word().subs.push(inner);
+        self.i = (end + 1).min(self.b.len());
     }
 
-    /// `<( ... )` / `>( ... )` at `self.i`.
-    fn process_substitution(&mut self) {
+    /// `$(( ... ))` or `${ ... }` at `self.i`, up to `next`, with its body at
+    /// `from..to`. `${x:-$(cmd)}`: lex the body so the substitution is seen.
+    fn expansion(&mut self, from: usize, to: usize, next: usize) {
+        let inner = self.slice(from, to);
+        self.raw_dynamic(self.i, next);
+        if inner.contains("$(") || inner.contains('`') {
+            self.word().subs.push(inner.to_owned());
+        }
+        self.i = next.min(self.b.len());
+    }
+
+    /// `$( ... )`, `<( ... )`, `>( ... )` or `=( ... )` at `self.i`.
+    fn substitution(&mut self) {
         let i = self.i;
         let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
         if !ok {
@@ -1476,7 +1450,7 @@ impl<'a> Tokenizer<'a> {
         let n1 = self.b.get(self.i + 1).copied();
         let n2 = self.b.get(self.i + 2).copied();
         if n1 == Some(b'(') {
-            self.process_substitution();
+            self.substitution();
             return;
         }
         self.broken_array = self.in_array;
@@ -1554,7 +1528,7 @@ impl<'a> Tokenizer<'a> {
                 b'(' if self.in_array && self.w.as_ref().is_some_and(|w| w.bytes == b"=") => {
                     // zsh's `=(cmd)`: the file `cmd` prints to.
                     self.i -= 1;
-                    self.process_substitution();
+                    self.substitution();
                 }
                 // Part of a pattern (`@(a|b)`, `*(#qN)`).
                 b'(' if self.in_array && self.w.is_some() => {
@@ -2875,8 +2849,6 @@ struct Frame {
     after_group: bool,
     start: usize,
     force_masked: bool,
-    /// The whole script may not run (its launcher was conditional).
-    conditional: bool,
     /// Open `if` / `while` / `until` / `for` / `case` constructs: commands
     /// inside may run zero times, or their status is only tested.
     compound: u32,
@@ -2930,7 +2902,6 @@ impl Frame {
             after_group: false,
             start,
             force_masked,
-            conditional,
             compound: 0,
             fn_pending: false,
             extend_last: false,
@@ -3006,12 +2977,9 @@ impl Frame {
         self.base_ctx().map(|c| Rc::clone(&c.loop_vars)).unwrap_or_default()
     }
 
+    /// The innermost scope. There is always one: the root is taken off only
+    /// where `step` ends the frame.
     fn top(&mut self) -> &mut Ctx {
-        if self.ctxs.is_empty() {
-            let mut root = Ctx::new(Group::Root, 0, self.start);
-            root.conditional = self.conditional;
-            self.ctxs.push(root);
-        }
         let last = self.ctxs.len() - 1;
         &mut self.ctxs[last]
     }
@@ -3026,7 +2994,6 @@ impl Frame {
         !self.cur.started && self.after_group && !out.is_empty()
     }
 
-    /// Records `< file` on the command that reads it.
     /// True when the last command listed runs where a command of this
     /// scope would run now. It does not inside `( cd x && cmd )`, whose
     /// redirect (`( ... ) > file`) is opened outside.
@@ -3038,6 +3005,7 @@ impl Frame {
         }
     }
 
+    /// Records `< file` on the command that reads it.
     fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         if is_ignored_input_file(&source) || self.cur.in_test() {
             return;
@@ -3089,6 +3057,15 @@ impl Frame {
                 opaque.insert(Opaque::CarryLimit);
             }
             push_write_target(targets, target);
+        }
+    }
+
+    /// Counts a redirect; the substitutions in its word start a command.
+    fn note_redirect(&mut self, subs: Vec<String>, out: &mut [SimpleCommand]) {
+        self.cur.redirects += 1;
+        if !subs.is_empty() {
+            self.begin(out);
+            self.cur.subs.extend(subs);
         }
     }
 
@@ -3247,35 +3224,17 @@ impl Frame {
                     self.close_group(Group::Paren, out, opaque);
                     self.after_group = true;
                 }
-                Tok::Redirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
-                }
+                Tok::Redirect(w) => self.note_redirect(w.subs, out),
                 Tok::InputRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_input_file(out, w.text, carry, opaque);
                 }
                 Tok::OutputRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::ReadWriteRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_input_file(out, w.text.clone(), carry, opaque);
                     self.note_write_target(out, w.text, carry, opaque);
                 }
@@ -3352,7 +3311,7 @@ impl Frame {
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
         // As the first 0.4.0 build read it, then with what the assignments and the
         // like bind, each within an allowance of its own.
-        let found = if path.contains('$') && !self.ctxs.is_empty() {
+        let found = if path.contains('$') {
             let mut found = bound_paths(&path, &self.vars(false), &mut carry.substitutions, opaque);
             if self.has_set() {
                 for p in bound_paths(&path, &self.vars(true), &mut carry.set_substitutions, opaque) {
@@ -3414,9 +3373,6 @@ impl Frame {
         carry: &mut Carry,
         opaque: &mut BTreeSet<Opaque>,
     ) -> Option<Bound> {
-        if self.ctxs.is_empty() {
-            return None;
-        }
         let vars = self.vars(true);
         // What could not be followed in the value counts where `name` is
         // used, not here; but a spent allowance is the line's.
@@ -3669,15 +3625,8 @@ impl Frame {
             && carry.listed.add(self.source, opaque)
         {
             out.push(SimpleCommand {
-                program: String::new(),
-                program_raw: String::new(),
-                args: Vec::new(),
                 env: merge_env(carry.copy(&base_env, opaque), std::mem::take(&mut cur.env), opaque),
-                text: String::new(),
                 depth,
-                piped: false,
-                status_masked: false,
-                operator_after: None,
                 conditional,
                 write_targets: std::mem::take(&mut cur.write_targets),
                 input_files: std::mem::take(&mut cur.input_files),
@@ -3747,21 +3696,19 @@ impl Frame {
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
             // As the first 0.4.0 build read them, then with what the assignments and
             // the like bind, each within a budget of its own.
-            if !self.ctxs.is_empty() {
-                let ignored = is_ignored_write_target;
-                let has_set = self.has_set();
-                let (trees, targets) = (write_trees.len(), write_targets.len());
-                add_bound_paths(&mut write_trees, (0, trees), &self.vars(false), &mut carry.substitutions, opaque, ignored);
-                if has_set {
-                    add_bound_paths(&mut write_trees, (0, trees), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
-                }
-                for tree in &write_trees[trees..] {
-                    push_write_target(&mut write_targets, tree.clone());
-                }
-                add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(false), &mut carry.substitutions, opaque, ignored);
-                if has_set {
-                    add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
-                }
+            let ignored = is_ignored_write_target;
+            let has_set = self.has_set();
+            let (trees, targets) = (write_trees.len(), write_targets.len());
+            add_bound_paths(&mut write_trees, (0, trees), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+            if has_set {
+                add_bound_paths(&mut write_trees, (0, trees), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
+            }
+            for tree in &write_trees[trees..] {
+                push_write_target(&mut write_targets, tree.clone());
+            }
+            add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+            if has_set {
+                add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
             }
             if is_apply_patch(&program) {
                 // Codex's patch tool, run from the shell: the patch is its
@@ -3797,9 +3744,6 @@ impl Frame {
                 env,
                 text,
                 depth,
-                piped: false,
-                status_masked: false,
-                operator_after: None,
                 conditional,
                 write_targets,
                 write_trees,
@@ -3807,9 +3751,7 @@ impl Frame {
             };
             // `cat "$f"` in `for f in a b`: the files `$f` names too (the
             // `< "$f"` redirects have theirs already).
-            if !self.ctxs.is_empty() {
-                cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
-            }
+            cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
             cmd.input_files = input_files;
             cmd.echoes_status = echoes_status && emitted == 1;
             out.push(cmd);
@@ -3941,7 +3883,7 @@ impl Frame {
         // those values are kept, and the binding is unknown. O(the names
         // and their values, up to MAX_ASSIGNED_VALUES each: a loop's list
         // has no such limit, and the first reading still has it all).
-        let unknown_bound: Vec<(String, Rc<Bound>)> = if unknown_names.is_empty() || self.ctxs.is_empty() {
+        let unknown_bound: Vec<(String, Rc<Bound>)> = if unknown_names.is_empty() {
             Vec::new()
         } else {
             let vars = self.vars(true);
@@ -5753,11 +5695,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     }
     match program {
         "eval" => {
-            if args.is_empty() {
-                return Unwrap::None;
-            }
-            let script: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-            return Unwrap::Script { script: script.join(" "), pipefail: false };
+            return joined_script("", args);
         }
         "find" => {
             let mut ranges = Vec::new();
@@ -5883,7 +5821,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
         if let Some(long) = full.strip_prefix("--") {
             let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
-                return Err(env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
+                return Err(joined_script(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
             }
             if matches!(program, "taskset" | "chrt" | "prlimit") && (t == "--pid" || t.starts_with("--pid=")) {
                 // These act on a running process; nothing is started.
@@ -5915,7 +5853,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
             }
             if program == "env" {
                 if let Some(p) = cluster.find('S') {
-                    return Err(env_split_string(&cluster[p + 1..], &args[i + 1..]));
+                    return Err(joined_script(&cluster[p + 1..], &args[i + 1..]));
                 }
             }
             // A value-taking option at the end of the cluster consumes the
@@ -6090,12 +6028,7 @@ fn sg_script(args: &[Word]) -> Unwrap {
     if args.get(i).is_some_and(|w| w.text == "-c") {
         i += 1;
     }
-    let words: Vec<&str> = args.get(i..).unwrap_or_default().iter().map(|w| w.text.as_str()).collect();
-    if words.is_empty() {
-        Unwrap::None
-    } else {
-        Unwrap::Script { script: words.join(" "), pipefail: false }
-    }
+    joined_script("", args.get(i..).unwrap_or_default())
 }
 
 /// `name[subscript]=value` (or `+=`): an array element assigned in front of
@@ -6405,12 +6338,7 @@ fn cmd_script(args: &[Word]) -> Unwrap {
         let t = args[i].text.as_str();
         let switch = if t.starts_with("//") { &t[1..] } else { t };
         if switch.eq_ignore_ascii_case("/c") || switch.eq_ignore_ascii_case("/k") {
-            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
-            return if rest.is_empty() {
-                Unwrap::None
-            } else {
-                Unwrap::Script { script: rest.join(" "), pipefail: false }
-            };
+            return joined_script("", &args[i + 1..]);
         }
         if t.starts_with('/') {
             i += 1;
@@ -6494,38 +6422,24 @@ fn powershell_script(args: &[Word], windows: bool) -> Unwrap {
             break;
         }
         if windows && ps_switch(t).is_none() {
-            let script: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
-            return Unwrap::Script { script: script.join(" "), pipefail: false };
+            return joined_script("", &args[i..]);
         }
         if is_ps_encoded_flag(t.split_once(':').map_or(t, |(flag, _)| flag)) {
             return Unwrap::Opaque(Opaque::Syntax);
         }
         if let Some((flag, attached)) = t.split_once(':') {
             if is_ps_command_flag(flag) {
-                let mut parts: Vec<&str> = Vec::new();
-                if !attached.is_empty() {
-                    parts.push(attached);
-                }
-                parts.extend(args[i + 1..].iter().map(|w| w.text.as_str()));
-                return if parts.is_empty() {
-                    Unwrap::None
-                } else {
-                    Unwrap::Script { script: parts.join(" "), pipefail: false }
-                };
+                return joined_script(attached, &args[i + 1..]);
             }
             i += 1;
             continue;
         }
         if is_ps_command_flag(t) {
-            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
-            if rest.as_slice() == ["-"] {
+            let rest = &args[i + 1..];
+            if matches!(rest, [w] if w.text == "-") {
                 return Unwrap::Stdin { pipefail: false };
             }
-            return if rest.is_empty() {
-                Unwrap::None
-            } else {
-                Unwrap::Script { script: rest.join(" "), pipefail: false }
-            };
+            return joined_script("", rest);
         }
         if let Some(switch) = ps_switch(t) {
             if starts_ps_switch(switch, "file", "f") {
@@ -6545,31 +6459,18 @@ fn invoke_expression_script(args: &[Word]) -> Unwrap {
     if let Some(first) = args.first() {
         if let Some((flag, attached)) = first.text.split_once(':') {
             if is_ps_command_flag(flag) {
-                let mut parts: Vec<&str> = Vec::new();
-                if !attached.is_empty() {
-                    parts.push(attached);
-                }
-                parts.extend(args[1..].iter().map(|w| w.text.as_str()));
-                return if parts.is_empty() {
-                    Unwrap::None
-                } else {
-                    Unwrap::Script { script: parts.join(" "), pipefail: false }
-                };
+                return joined_script(attached, &args[1..]);
             }
         } else if is_ps_command_flag(&first.text) {
             i = 1;
         }
     }
-    let rest: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
-    if rest.is_empty() {
-        Unwrap::None
-    } else {
-        Unwrap::Script { script: rest.join(" "), pipefail: false }
-    }
+    joined_script("", &args[i..])
 }
 
-/// `env -S 'cmd args' more`: the string is split into a command line.
-fn env_split_string(attached: &str, rest: &[Word]) -> Unwrap {
+/// The script the words make joined with spaces, after `attached` when that
+/// is not empty (`env -S'cmd args' more`, `-Command:cmd args`).
+fn joined_script(attached: &str, rest: &[Word]) -> Unwrap {
     let mut parts: Vec<&str> = Vec::new();
     if !attached.is_empty() {
         parts.push(attached);

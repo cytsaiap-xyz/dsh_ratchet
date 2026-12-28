@@ -144,10 +144,6 @@ impl HookTranslator for GeminiTranslator {
         Harness::Gemini
     }
 
-    fn fail_open_fallback(&self, _event: HookEventName) -> HookOutput {
-        empty_json()
-    }
-
     fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
         let meta = EventMeta {
             session_id: first_non_empty_str(payload, &["session_id", "sessionId"]).unwrap_or_default(),

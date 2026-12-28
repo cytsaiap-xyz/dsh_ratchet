@@ -7,18 +7,11 @@ use ratchet_core::skill::{
     RULE_WRITE_KEYS, SCENARIO_KEYS,
 };
 
+use crate::commands::plural;
 use crate::style;
 
 use super::baseline::BASELINE_FILE;
 use super::{LintReport, EXIT_CLEAN, EXIT_PROBLEMS};
-
-// ---------------------------------------------------------------------------
-// Output
-// ---------------------------------------------------------------------------
-
-pub(super) fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
 
 fn format_headline(d: &Diagnostic) -> String {
     let loc = format!("{}:{}:{}", d.file, d.line, d.col);
@@ -78,7 +71,7 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
         }
         let omitted_line = format!(
             "{} omitted; pass --all to list.",
-            count(omitted_prose, "judgment claim", "judgment claims")
+            plural(omitted_prose, "judgment claim", "judgment claims")
         );
         out.push_str(&style::dim(&omitted_line));
         out.push('\n');
@@ -104,7 +97,7 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
     if s.baselined > 0 {
         let line = format!(
             "{} in {BASELINE_FILE} not shown; pass --no-baseline to list.",
-            count(s.baselined, "known warning", "known warnings")
+            plural(s.baselined, "known warning", "known warnings")
         );
         out.push_str(&style::dim(&line));
         out.push('\n');
@@ -112,7 +105,7 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
             out.push_str(&format!(
                 "{} {} can become {}: run `ratchet lint --fix --rules{}`.\n",
                 style::cyan("Next:"),
-                count(report.baselined_enforceable, "of them", "of them"),
+                plural(report.baselined_enforceable, "of them", "of them"),
                 if report.baselined_enforceable == 1 { "a rule" } else { "rules" },
                 if previewed { "" } else { " --dry-run" },
             ));
@@ -123,7 +116,7 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
         out.push_str(&format!(
             "{} {} in {BASELINE_FILE} no longer {}; run `ratchet baseline --prune` to drop {}.\n",
             style::cyan("Fixed:"),
-            count(fixed, "warning", "warnings"),
+            plural(fixed, "warning", "warnings"),
             if fixed == 1 { "fires" } else { "fire" },
             if fixed == 1 { "it" } else { "them" },
         ));
@@ -145,10 +138,10 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
     };
     let summary_line = format!(
         "{}{in_checks_file}, {} run, {}, {}{}.",
-        count(s.rules + s.checks_file_rules, "rule", "rules"),
-        count(s.examples, "example", "examples"),
-        count(s.unchecked_claims, "unchecked claim", "unchecked claims"),
-        count(s.stale_references, "stale reference", "stale references"),
+        plural(s.rules + s.checks_file_rules, "rule", "rules"),
+        plural(s.examples, "example", "examples"),
+        plural(s.unchecked_claims, "unchecked claim", "unchecked claims"),
+        plural(s.stale_references, "stale reference", "stale references"),
         tokens_suffix,
     );
     out.push_str(&style::dim(&summary_line));
@@ -166,7 +159,7 @@ pub fn render_strict_note(report: &LintReport, show_all_prose: bool) -> String {
     format!(
         "{} --strict counts {}: pass --all to list, then mark advice with `<!-- ratchet: advice -->` or record today's with `ratchet baseline`.\n",
         style::warn("Failed:"),
-        count(report.diagnostics.len(), "omitted claim as a warning", "omitted claims as warnings"),
+        plural(report.diagnostics.len(), "omitted claim as a warning", "omitted claims as warnings"),
     )
 }
 
@@ -267,12 +260,11 @@ pub fn render_sarif(report: &LintReport, show_all_prose: bool) -> String {
     let rules: Vec<serde_json::Value> = Code::ALL
         .iter()
         .map(|code| {
-            let level = if code.as_str().starts_with('E') { "error" } else { "warning" };
             serde_json::json!({
                 "id": code.as_str(),
                 "shortDescription": { "text": code_summary(*code) },
                 "help": { "text": default_hint(*code) },
-                "defaultConfiguration": { "level": level },
+                "defaultConfiguration": { "level": code.severity().as_str() },
             })
         })
         .collect();
@@ -369,7 +361,7 @@ pub fn render_github_annotations(report: &LintReport, show_all_prose: bool) -> S
             out.push_str(&format!(
                 "::{} title=ratchet lint::{} more are in the log of this step; GitHub shows ten annotations of a level.\n",
                 severity.as_str(),
-                count(rest, severity.as_str(), &format!("{}s", severity.as_str())),
+                plural(rest, severity.as_str(), &format!("{}s", severity.as_str())),
             ));
         }
     }

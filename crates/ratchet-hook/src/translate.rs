@@ -18,7 +18,7 @@ use ratchet_core::types::{
 };
 use serde_json::{json, Value};
 
-use crate::runtime::{fail_closed_on_corrupt, handle_parsed_batch_entry, handle_parsed_entry};
+use crate::runtime::{fail_closed_on_corrupt, fail_open_output, handle_parsed_batch_entry, handle_parsed_entry};
 use crate::{Harness, Options};
 
 /// Typed result of translating a harness payload into a Ratchet hook event.
@@ -160,6 +160,8 @@ impl EventMeta {
 
 /// Output of translating a harness payload: either a single event or a batch
 /// of `PreToolUse` events evaluated against one loaded plan (Codex `apply_patch`).
+/// The first event of a batch names the repository; one that is no
+/// `PreToolUse` does only that.
 pub(crate) enum Translation {
     Single(Box<TranslatedEvent>),
     Batch(Vec<TranslatedEvent>),
@@ -168,6 +170,15 @@ pub(crate) enum Translation {
 impl Translation {
     pub(crate) fn single(event: TranslatedEvent) -> Self {
         Self::Single(Box::new(event))
+    }
+
+    /// `events` as a batch; one alone is a single event.
+    pub(crate) fn batch(mut events: Vec<TranslatedEvent>) -> Self {
+        if events.len() == 1 {
+            Self::single(events.swap_remove(0))
+        } else {
+            Self::Batch(events)
+        }
     }
 }
 
@@ -188,8 +199,8 @@ pub(crate) trait HookTranslator {
     }
 
     /// Fail-open output when `translate_value` returns `None` or panics.
-    fn fail_open_fallback(&self, _event: HookEventName) -> HookOutput {
-        HookOutput::silent()
+    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
+        fail_open_output(event, self.harness())
     }
 
     /// True when `--async`/`quiet` must be forced off (Antigravity).
@@ -260,22 +271,7 @@ pub(crate) fn run_adapter_entry<T: HookTranslator>(
             if batch.is_empty() {
                 return translator.fail_open_fallback(event);
             }
-            if batch.len() == 1 {
-                let translated = &batch[0];
-                let out = handle_parsed_entry(
-                    translated.event_name,
-                    translated,
-                    &inner,
-                    arm_watchdog,
-                    started,
-                );
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    translator.after_dispatch(event, translated, &out);
-                }));
-                out
-            } else {
-                handle_parsed_batch_entry(&batch, &inner, arm_watchdog, started)
-            }
+            handle_parsed_batch_entry(&batch, &inner, arm_watchdog, started)
         }
     };
     catch_unwind(AssertUnwindSafe(|| translator.translate_output(event, &claude_output)))
@@ -501,11 +497,6 @@ pub(crate) fn empty_json() -> HookOutput {
     HookOutput { exit_code: 0, stdout: "{}".to_owned(), stderr: String::new() }
 }
 
-/// Extracts the first non-empty path string from `tool_input` using `keys` in order.
-pub(crate) fn extract_write_path(tool_input: &Value, keys: &[&str]) -> Option<String> {
-    first_non_empty_str(tool_input, keys)
-}
-
 /// Extracts an integer exit code (`exit_code`, `exitCode`, or `exit`) from a single JSON value.
 pub(crate) fn value_exit_code(value: &Value) -> Option<i64> {
     value
@@ -629,18 +620,36 @@ pub(crate) fn normalize_tool(
         return Some(NormalizedTool::bash(command, bg));
     }
     if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-        let file_path = extract_write_path(&tool_input, map.write_path_keys)?;
+        let file_path = first_non_empty_str(&tool_input, map.write_path_keys)?;
         return Some(NormalizedTool::write(canonical, file_path, Some(tool_input)));
     }
     if map.extra_write_tools.contains(&tool_name) {
-        let file_path = extract_write_path(&tool_input, map.write_path_keys)?;
+        let file_path = first_non_empty_str(&tool_input, map.write_path_keys)?;
         return Some(NormalizedTool::write("Write", file_path, Some(tool_input)));
     }
     if READ_TOOLS.contains(&tool_name) || map.extra_read_tools.contains(&tool_name) {
-        let file_path = extract_write_path(&tool_input, map.write_path_keys)?;
+        let file_path = first_non_empty_str(&tool_input, map.write_path_keys)?;
         return Some(NormalizedTool::read(file_path));
     }
     (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
+}
+
+/// The working directory a shell call names for itself (`workdir`, or
+/// `working_directory` as a `local_shell` action names it), unless it is
+/// the event's `cwd`. Codex 0.177 sends the call's directory as the event's
+/// `cwd` and no `workdir`; an older or other client may send it here, and
+/// OpenCode does.
+pub(crate) fn call_workdir(tool_input: &Value, cwd: &str) -> Option<String> {
+    let dir = non_empty_str(tool_input, "workdir").or_else(|| non_empty_str(tool_input, "working_directory"))?;
+    let same = !cwd.is_empty() && (dir == cwd || dir.trim_end_matches('/') == cwd.trim_end_matches('/'));
+    if same || dir == "." {
+        return None;
+    }
+    // This is a literal path, not a shell operand. A synthetic `cd` would
+    // lose Windows drive paths and names containing glob characters.
+    let path = std::path::Path::new(cwd).join(dir);
+    let path = if path.is_absolute() { path } else { std::env::current_dir().ok()?.join(path) };
+    path.into_os_string().into_string().ok()
 }
 
 /// Tools whose input is a patch in the `apply_patch` format, where an adapter
@@ -658,7 +667,7 @@ pub(crate) fn pre_tool_translation(
     map: &ToolMap<'_>,
 ) -> Option<Translation> {
     if PATCH_TOOLS.contains(&tool_name) && map.extra_write_tools.contains(&tool_name) {
-        let own_path = extract_write_path(&tool_input, map.write_path_keys);
+        let own_path = first_non_empty_str(&tool_input, map.write_path_keys);
         let writes = patch_writes(&tool_input, map.write_path_keys);
         // Only the path the input names itself: no patch, a write as any other.
         if writes.iter().any(|(path, added)| added.is_some() || own_path.as_ref() != Some(path)) {
@@ -670,7 +679,7 @@ pub(crate) fn pre_tool_translation(
 
 /// One write event for each file of `patch_writes`.
 pub(crate) fn patch_batch(meta: &EventMeta, writes: Vec<(String, Option<String>)>) -> Translation {
-    Translation::Batch(writes.into_iter().map(|(path, added)| meta.clone().pre_tool_write(path, added)).collect())
+    Translation::batch(writes.into_iter().map(|(path, added)| meta.clone().pre_tool_write(path, added)).collect())
 }
 
 /// The files the input of a patch tool writes, in order and without
@@ -688,7 +697,7 @@ pub(crate) fn patch_writes(tool_input: &Value, path_keys: &[&str]) -> Vec<(Strin
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
     // The files the next lines are added to.
     let mut open: BTreeSet<usize> = BTreeSet::new();
-    if let Some(path) = extract_write_path(tool_input, path_keys) {
+    if let Some(path) = first_non_empty_str(tool_input, path_keys) {
         at.insert(path.clone(), 0);
         writes.push((path, None));
         open.insert(0);

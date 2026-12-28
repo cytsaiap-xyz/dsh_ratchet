@@ -111,15 +111,8 @@ impl HarnessId {
     /// Parses `"all"` or a comma-separated list of harness names/aliases into
     /// a deduplicated list preserving input order.
     pub fn parse_list(s: &str) -> Result<Vec<HarnessId>> {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            bail!(
-                "empty harness list; expected `all` or a comma-separated list of: {}",
-                Self::ALL.iter().map(|h| h.as_str()).collect::<Vec<_>>().join(", ")
-            );
-        }
         let mut out = Vec::new();
-        for part in trimmed.split(',') {
+        for part in s.split(',') {
             let token = part.trim();
             if token.is_empty() {
                 continue;
@@ -278,6 +271,12 @@ pub trait HarnessAdapter: Sync {
     fn shared_hooks_differ(&self, _root: &Path, _plan: &Plan) -> Result<Option<bool>> {
         Ok(None)
     }
+    /// Whether the local file with this plan's stamp is another than this
+    /// version writes for the binary it names. Only asked of a harness that
+    /// may not load such a file, so that no hook can bring it up to date.
+    fn local_hooks_differ(&self, _root: &Path, _plan: &Plan) -> bool {
+        false
+    }
     /// Re-syncs hooks while preserving committed `--shared` mode when active:
     /// calls `sync_shared` if `has_shared_hooks(root)` is true, else `sync_in`.
     fn resync_preserving_mode(
@@ -353,16 +352,12 @@ struct WindsurfAdapter;
 struct Guarded<A>(A);
 
 impl<A: HarnessAdapter> Guarded<A> {
-    fn refuse(&self, root: &Path, rel: &str) -> Result<()> {
-        paths::refuse_link_out(root, rel)
-    }
-
     fn local(&self, root: &Path) -> Result<()> {
-        self.refuse(root, self.0.hooks_rel_path())
+        paths::refuse_link_out(root, self.0.hooks_rel_path())
     }
 
     fn shared(&self, root: &Path) -> Result<()> {
-        self.0.shared_hooks_rel_path().map_or(Ok(()), |rel| self.refuse(root, rel))
+        self.0.shared_hooks_rel_path().map_or(Ok(()), |rel| paths::refuse_link_out(root, rel))
     }
 }
 
@@ -397,6 +392,9 @@ impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
         }
         self.0.installed_binaries(root)
     }
+    fn local_hooks_differ(&self, root: &Path, plan: &Plan) -> bool {
+        self.local(root).is_ok() && self.0.local_hooks_differ(root, plan)
+    }
     fn created_by_ratchet(&self, root: &Path) -> bool { self.0.created_by_ratchet(root) }
     fn post_sync_note(&self) -> Option<&'static str> { self.0.post_sync_note() }
     fn shared_hooks_rel_path(&self) -> Option<&'static str> { self.0.shared_hooks_rel_path() }
@@ -410,19 +408,6 @@ impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
     fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
         self.shared(root)?;
         self.0.shared_hooks_differ(root, plan)
-    }
-    fn resync_preserving_mode(
-        &self,
-        root: &Path,
-        plan: &Plan,
-        bin: &Path,
-        state_dir: &Path,
-    ) -> Result<Option<SyncReport>> {
-        if self.has_shared_hooks(root) {
-            self.sync_shared(root, plan)
-        } else {
-            self.sync_in(root, plan, bin, state_dir).map(Some)
-        }
     }
 }
 
@@ -760,6 +745,9 @@ impl HarnessAdapter for OpenCodeAdapter {
     }
     fn installed_binaries(&self, root: &Path) -> Vec<String> {
         opencode::installed_binaries(root)
+    }
+    fn local_hooks_differ(&self, root: &Path, plan: &Plan) -> bool {
+        opencode::differs(root, plan)
     }
     fn created_by_ratchet(&self, root: &Path) -> bool {
         opencode::created_by_ratchet(root)

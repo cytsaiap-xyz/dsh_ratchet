@@ -287,19 +287,8 @@ pub(crate) fn show(id: &str, json: bool) -> Result<i32> {
     if !scenarios.is_empty() {
         field("scenarios", &scenarios.join(", "));
     }
-    let counts: Vec<String> = [
-        (hits.blocked, "blocked"),
-        (hits.asked, "asked"),
-        (hits.approved, "approved"),
-        (hits.warned, "warned"),
-        (hits.would_block, "would-block"),
-        (hits.disputed, "disputed"),
-    ]
-    .iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, what)| format!("{n} {what}"))
-    .collect();
-    field("hits", &if counts.is_empty() { "none on this machine".to_owned() } else { counts.join(" · ") });
+    let counts = hits.counts();
+    field("hits", if counts.is_empty() { "none on this machine" } else { &counts });
     for e in &recent {
         let detail: String = e.detail.chars().take(100).collect();
         outln!("    {}  {:9}  {}", style::dim(&format_utc_ts(e.ts)), event_kind_label(e.kind), sanitize(&detail));

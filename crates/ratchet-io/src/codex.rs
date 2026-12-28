@@ -25,7 +25,7 @@ use crate::harness::json_store::{
     strip_nested_handlers, sync_json_file, shared_json_file_differs, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".codex/hooks.json";
@@ -154,12 +154,7 @@ fn entries_for(
     force_session_start: bool,
 ) -> (Vec<(&'static str, Value)>, usize) {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let handler = |event: HookEventName, timeout: u32| {
         let cmd = match binary {
             Some(bin) => command_line(bin, event, stamp),
@@ -398,44 +393,7 @@ pub fn status(root: &Path) -> Result<HookStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::plan_from_bytes;
-    use crate::testutil::{temp_dir, write};
-
-    const ACTION: &str = r#"
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Never use npm." }
-    level: enforce
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-"#;
-    const WRITE: &str = r#"
-  - id: no-env
-    kind: action
-    from: { source: AGENTS.md, quote: "Never edit .env files." }
-    level: enforce
-    match: { write: [".env*"] }
-    message: "{{file}} is edited by hand."
-    tests: { match: [".env"], no_match: ["src/env.ts"] }
-"#;
-    const FRESH: &str = r#"
-  - id: tests-fresh
-    kind: freshness
-    from: { source: AGENTS.md, quote: "pnpm test must pass." }
-    level: enforce
-    when: { changed: ["src/**/*.ts"] }
-    require: { commands: ["pnpm test"], accept_scoped: false }
-    message: "Run pnpm test."
-    tests:
-      - { trace: [{ edit: src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
-      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: src/a.ts }, { stop: {} }], expect: fail }
-"#;
-
-    fn plan(rules: &[&str]) -> Plan {
-        let text = format!("ratchet: 1\nchecks:\n{}", rules.concat());
-        plan_from_bytes(text.as_bytes(), &|_| None).unwrap().plan
-    }
+    use crate::testutil::{plan, temp_dir, write, ACTION, FRESH, WRITE};
 
     #[test]
     fn block_shape_and_stamp_extraction() {

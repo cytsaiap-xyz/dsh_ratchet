@@ -6,8 +6,16 @@
 //! `<bin> hook <event> --harness opencode --stamp <stamp>` with fail-open
 //! error handling.
 //!
-//! Note: OpenCode does not yet expose a synchronous stop-blocking hook; finish
-//! rules are enforced in CI and `ratchet check`.
+//! One file serves both plugin interfaces, as both read it from the same
+//! place. OpenCode 2 takes a default export with an `id` and a `setup`
+//! function, which registers the hooks, and loads nothing else. OpenCode 1
+//! calls the `server` function of such an export since 1.3.4, which returns
+//! them. OpenCode 2 may serve several projects from one process, so the
+//! directory comes from it and the hook is not waited for synchronously.
+//!
+//! Note: OpenCode 1 has no hook that can keep a turn going, and that of
+//! OpenCode 2 is experimental; finish rules are enforced in CI and
+//! `ratchet check`.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ratchet_core::types::{HookEventName, Plan};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The generated plugin path, relative to the repo root.
@@ -92,18 +100,117 @@ fn is_ratchet_plugin(text: &str) -> bool {
     find_stamp(text).is_some()
 }
 
+const PLUGIN_COMMON: &str = r#"
+type Reply = Record<string, unknown> | null;
+
+function runRatchet(event: string, cwd: string, payload: Record<string, unknown>): Promise<Reply> {
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(
+        RATCHET_BIN,
+        ["hook", event, "--harness", "opencode", "--stamp", RATCHET_STAMP],
+        { cwd, encoding: "utf8", timeout: 5000, windowsHide: true },
+        (_error, stdout) => {
+          try {
+            const parsed = JSON.parse(stdout);
+            resolve(parsed && typeof parsed === "object" ? parsed : null);
+          } catch {
+            resolve(null);
+          }
+        },
+      );
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(JSON.stringify({ ...payload, cwd }));
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function throwIfDenied(reply: Reply): void {
+  if (reply?.decision === "deny" && typeof reply.reason === "string" && reply.reason) {
+    throw new Error(reply.reason);
+  }
+}
+
+// The commit a session starts on, noted before its first tool call: what is
+// changed by then is not the agent's.
+const sessions = new Map<string, Promise<Reply>>();
+
+function startSession(sessionID: string, cwd: string): Promise<Reply> {
+  if (!NEEDS_START || !sessionID) return Promise.resolve(null);
+  let start = sessions.get(sessionID);
+  if (!start) {
+    start = runRatchet("session.start", cwd, { sessionID });
+    sessions.set(sessionID, start);
+  }
+  return start;
+}
+
+const isShell = (tool: unknown): boolean => tool === "bash" || tool === "shell";
+"#;
+
+const V1_BEFORE: &str = r#"    "tool.execute.before": async (input: any, output: any) => {
+      await startSession(input?.sessionID ?? "", cwd);
+      throwIfDenied(
+        await runRatchet("tool.execute.before", cwd, {
+          sessionID: input?.sessionID ?? "",
+          callID: input?.callID ?? "",
+          tool: input?.tool ?? "",
+          args: output?.args ?? input?.args ?? {},
+        }),
+      );
+    },
+"#;
+
+const V1_AFTER: &str = r#"    "tool.execute.after": async (input: any, output: any) => {
+      if (!isShell(input?.tool)) return;
+      await runRatchet("tool.execute.after", cwd, {
+        sessionID: input?.sessionID ?? "",
+        callID: input?.callID ?? "",
+        tool: input.tool,
+        args: input?.args ?? {},
+        output: output?.output ?? "",
+        metadata: output?.metadata ?? {},
+      });
+    },
+"#;
+
+const V2_BEFORE: &str = r#"    await ctx.tool.hook("execute.before", async (event: any) => {
+      await startSession(event?.sessionID ?? "", cwd);
+      throwIfDenied(
+        await runRatchet("tool.execute.before", cwd, {
+          sessionID: event?.sessionID ?? "",
+          callID: event?.id ?? "",
+          tool: event?.tool ?? "",
+          args: event?.input ?? {},
+        }),
+      );
+    });
+"#;
+
+const V2_AFTER: &str = r#"    await ctx.tool.hook("execute.after", async (event: any) => {
+      if (!isShell(event?.tool)) return;
+      await runRatchet("tool.execute.after", cwd, {
+        sessionID: event?.sessionID ?? "",
+        callID: event?.id ?? "",
+        tool: event.tool,
+        args: event?.input ?? {},
+        ...(event?.status === "error"
+          ? { error: String(event?.error?.message || "tool failed") }
+          : { result: { output: event?.result?.output ?? null, metadata: event?.result?.metadata ?? null } }),
+      });
+    });
+"#;
+
 /// Pure: renders the OpenCode TypeScript plugin source for `plan`, `binary`,
 /// and `stamp`, returning `None` when no pre/post tool hooks are needed.
 pub fn render_plugin(plan: &Plan, binary: &str, stamp: &str) -> Option<(String, usize)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
 
-    let has_pre_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse);
+    let has_start = specs.iter().any(|h| h.event == HookEventName::SessionStart);
+    let has_pre_tool = has_start || specs.iter().any(|h| h.event == HookEventName::PreToolUse);
     let has_post_tool = has(HookEventName::PostToolUse, &["Bash"]);
 
     let count = usize::from(has_pre_tool) + usize::from(has_post_tool);
@@ -118,70 +225,22 @@ pub fn render_plugin(plan: &Plan, binary: &str, stamp: &str) -> Option<(String, 
     out.push_str("// Generated by Ratchet — do not edit by hand (run `ratchet sync` to update).\n");
     out.push_str(&format!("{STAMP_HEADER}{stamp}\n"));
     out.push_str(&format!("{BINARY_HEADER}{binary}\n"));
-    out.push_str("import { spawnSync } from \"node:child_process\";\n\n");
+    out.push_str("import { execFile } from \"node:child_process\";\n\n");
     out.push_str(&format!("const RATCHET_BIN = {bin_lit};\n"));
-    out.push_str(&format!("const RATCHET_STAMP = {stamp_lit};\n\n"));
-    out.push_str(
-        r#"function runRatchet(event: string, payload: unknown): Record<string, unknown> | null {
-  try {
-    const res = spawnSync(
-      RATCHET_BIN,
-      ["hook", event, "--harness", "opencode", "--stamp", RATCHET_STAMP],
-      {
-        input: JSON.stringify(payload),
-        encoding: "utf8",
-        cwd: process.cwd(),
-        timeout: 5000,
-      },
-    );
-    if (res.error || !res.stdout) return null;
-    const raw = res.stdout.trim();
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-export const RatchetPlugin = async (_ctx: any) => ({
-"#,
-    );
-
-    if has_pre_tool {
-        out.push_str(
-            r#"  "tool.execute.before": async (input: any, output: any) => {
-    const res = runRatchet("tool.execute.before", {
-      sessionID: input?.sessionID ?? input?.session_id ?? "",
-      tool: input?.tool ?? "",
-      args: output?.args ?? input?.args ?? {},
-      cwd: process.cwd(),
-    });
-    if (res && res.decision === "deny" && typeof res.reason === "string" && res.reason) {
-      throw new Error(res.reason);
-    }
-  },
-"#,
-        );
-    }
-
-    if has_post_tool {
-        out.push_str(
-            r#"  "tool.execute.after": async (input: any, output: any) => {
-    runRatchet("tool.execute.after", {
-      sessionID: input?.sessionID ?? input?.session_id ?? "",
-      tool: input?.tool ?? "",
-      args: input?.args ?? {},
-      output: output?.output ?? "",
-      metadata: output?.metadata ?? {},
-      cwd: process.cwd(),
-    });
-  },
-"#,
-        );
-    }
-
-    out.push_str("});\n\nexport default RatchetPlugin;\n");
+    out.push_str(&format!("const RATCHET_STAMP = {stamp_lit};\n"));
+    out.push_str(&format!("const NEEDS_START = {has_start};\n"));
+    out.push_str(PLUGIN_COMMON);
+    let part = |wanted: bool, text: &'static str| if wanted { text } else { "" };
+    out.push_str("\n// OpenCode 1.\nexport const RatchetPlugin = async (ctx: any) => {\n");
+    out.push_str("  const cwd: string = ctx?.directory || process.cwd();\n  return {\n");
+    out.push_str(part(has_pre_tool, V1_BEFORE));
+    out.push_str(part(has_post_tool, V1_AFTER));
+    out.push_str("  };\n};\n\n// OpenCode 2 calls `setup`, OpenCode 1 calls `server`.\nexport default {\n  id: \"ratchet\",\n");
+    out.push_str("  server: RatchetPlugin,\n  setup: async (ctx: any) => {\n");
+    out.push_str("    const cwd: string = ctx?.location?.directory || process.cwd();\n");
+    out.push_str(part(has_pre_tool, V2_BEFORE));
+    out.push_str(part(has_post_tool, V2_AFTER));
+    out.push_str("  },\n};\n");
     Some((out, count))
 }
 
@@ -314,6 +373,16 @@ pub fn installed_binaries(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether the installed plugin has the stamp of `plan` and is still not what
+/// this version writes for the binary it names.
+pub fn differs(root: &Path, plan: &Plan) -> bool {
+    let Ok(Some(text)) = read_text(&target(root)) else { return false };
+    let stamp = hook_stamp(plan);
+    let binary = find_binaries(&text).pop().unwrap_or_default();
+    find_stamp(&text).as_deref() == Some(stamp.as_str())
+        && render_plugin(plan, &binary, &stamp).is_some_and(|(ours, _)| ours != text)
+}
+
 /// Inspection summary for `<root>/.opencode/plugins/ratchet.ts`.
 pub fn status(root: &Path) -> Result<HookStatus> {
     let text = read_text(&target(root))?;
@@ -331,35 +400,7 @@ pub fn status(root: &Path) -> Result<HookStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::plan_from_bytes;
-    use crate::testutil::{temp_dir, write};
-
-    const ACTION: &str = r#"
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Never use npm." }
-    level: enforce
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-"#;
-    const FRESH: &str = r#"
-  - id: tests-fresh
-    kind: freshness
-    from: { source: AGENTS.md, quote: "pnpm test must pass." }
-    level: enforce
-    when: { changed: ["src/**/*.ts"] }
-    require: { commands: ["pnpm test"], accept_scoped: false }
-    message: "Run pnpm test."
-    tests:
-      - { trace: [{ edit: src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
-      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: src/a.ts }, { stop: {} }], expect: fail }
-"#;
-
-    fn plan(rules: &[&str]) -> Plan {
-        let text = format!("ratchet: 1\nchecks:\n{}", rules.concat());
-        plan_from_bytes(text.as_bytes(), &|_| None).unwrap().plan
-    }
+    use crate::testutil::{plan, temp_dir, write, ACTION, FRESH};
 
     #[test]
     fn generates_plugin_with_before_throw_and_after_evidence() {
@@ -367,12 +408,25 @@ mod tests {
         let (code, count) = render_plugin(&p, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 2);
         assert!(code.contains("// ratchet-stamp: 0123456789abcdef"));
-        assert!(code.contains("\"tool.execute.before\""));
-        assert!(code.contains("throw new Error(res.reason)"));
-        assert!(code.contains("\"tool.execute.after\""));
+        assert!(code.contains("throw new Error(reply.reason)"));
         assert!(code.contains("\"--harness\", \"opencode\""));
+        // OpenCode 1 calls `server`, OpenCode 2 loads an `id` with a `setup`.
+        assert!(code.contains("export default {\n  id: \"ratchet\",\n  server: RatchetPlugin,\n  setup: async (ctx: any) => {"));
+        for hook in ["\"tool.execute.before\": async", "\"tool.execute.after\": async", "ctx.tool.hook(\"execute.before\"", "ctx.tool.hook(\"execute.after\""] {
+            assert_eq!(code.matches(hook).count(), 1, "{hook}");
+        }
+        // A finish rule needs the commit the session starts on.
+        assert!(code.contains("const NEEDS_START = true;") && code.matches("await startSession(").count() == 2);
         assert_eq!(find_stamp(&code).as_deref(), Some("0123456789abcdef"));
         assert_eq!(find_binaries(&code), vec!["/abs/ratchet".to_owned()]);
+    }
+
+    #[test]
+    fn a_plugin_without_finish_rules_records_nothing() {
+        let (code, count) = render_plugin(&plan(&[ACTION]), "/abs/ratchet", "0123456789abcdef").unwrap();
+        assert_eq!(count, 1);
+        assert!(code.contains("const NEEDS_START = false;"));
+        assert!(code.contains("ctx.tool.hook(\"execute.before\"") && !code.contains("execute.after\""));
     }
 
     #[test]
@@ -388,6 +442,15 @@ mod tests {
         assert!(r.changed && r.handlers == 1);
         assert_eq!(stamp(&root).unwrap().as_deref(), Some(hook_stamp(&p).as_str()));
         assert!(!sync_in(&root, &p, Path::new("/abs/ratchet"), &state).unwrap().changed);
+
+        // A file another version wrote for the same rules.
+        assert!(!differs(&root, &p));
+        let ours = std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap();
+        write(&root, HOOKS_PATH, &ours.replace("export default {", "export const other = {"));
+        assert!(differs(&root, &p));
+        assert!(!differs(&root, &plan(&[ACTION, FRESH])), "other rules: the stamp says so");
+        assert!(sync_in(&root, &p, Path::new("/abs/ratchet"), &state).unwrap().changed);
+        assert!(!differs(&root, &p));
 
         assert!(remove_in(&root, &state).unwrap());
         assert!(!remove_in(&root, &state).unwrap());

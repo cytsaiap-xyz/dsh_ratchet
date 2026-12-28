@@ -15,7 +15,9 @@ use crate::commands::{run_fixtures, FixtureOutcome};
 use crate::detect::Toolchain;
 
 use super::contradictions::stance_clause_before;
-use super::facts::{Cached, Makefile, RepoFacts};
+#[cfg(test)]
+use super::facts::RepoFacts;
+use super::facts::{Cached, Makefile};
 #[cfg(test)]
 use super::rules::{visible_prose, Visible};
 use super::{clip, diag, LintFile, ABSOLUTES};
@@ -853,7 +855,6 @@ fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagn
 /// about is noted there and nothing is reported, so that a file's paths
 /// can be asked about together before they are checked one by one.
 fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Option<&mut StaleAsks>) -> Option<Diagnostic> {
-    let facts = cached.inner;
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
     if lead.iter().any(|p| GENERATED_DIRS.contains(p)) {
@@ -864,7 +865,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
         return None;
     }
     let all = bases(rel);
-    if all.iter().any(|base| join_rel(base, token).is_some_and(|p| facts.path_exists(root, &p))) {
+    if all.iter().any(|base| join_rel(base, token).is_some_and(|p| cached.path_exists(root, &p))) {
         return None;
     }
     // The deepest existing prefix, seen from the file's directory or the
@@ -880,7 +881,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
                 break;
             }
             let Some(prefix) = join_rel(base, &lead[..depth].join("/")) else { continue };
-            if !prefix.is_empty() && facts.path_exists(root, &prefix) {
+            if !prefix.is_empty() && cached.path_exists(root, &prefix) {
                 if anchor.as_ref().is_none_or(|(d, _, _)| depth > *d) {
                     anchor = Some((depth, prefix, base));
                 }
@@ -913,7 +914,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
     // "the catalog at `other-skill`'s `references/catalog.md`": the path
     // of a neighbouring skill, written the way that skill writes it.
     if let Some(parent) = join_rel(own, "..") {
-        let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
+        let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| cached.path_exists(root, &p));
         // Only a neighbour with an entry of the path's first name can hold
         // it. A path that starts with `./` or `../` is tried at each.
         let dots = |part: &&str| matches!(*part, "." | "..");
@@ -1286,24 +1287,22 @@ const SYMBOL_PROHIBITION_WORDS: &[&str] = &[
 ];
 
 /// Well-known standard runtime / CI / Ratchet environment variables that never
-/// need to appear in `.env.example`.
+/// need to appear in `.env.example`. One word (`PATH`) is not taken for a
+/// variable in the first place (`is_env_var_name`).
 const STANDARD_ENV_VARS: &[&str] = &[
-    "PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "PWD", "OLDPWD", "TMPDIR", "EDITOR", "VISUAL",
-    "CI", "DEBUG", "VERBOSE", "TZ", "PORT", "HOST", "HOSTNAME",
-    "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NPM_TOKEN", "PNPM_HOME",
-    "RUST_LOG", "RUST_BACKTRACE", "RUSTFLAGS", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_MANIFEST_DIR",
-    "GOPATH", "GOROOT", "GOBIN", "CGO_ENABLED", "GOOS", "GOARCH",
-    "PYTHONPATH", "VIRTUAL_ENV", "PIP_INDEX_URL", "UV_CACHE_DIR",
+    "LC_ALL", "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NPM_TOKEN", "PNPM_HOME",
+    "RUST_LOG", "RUST_BACKTRACE", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_MANIFEST_DIR",
+    "CGO_ENABLED", "VIRTUAL_ENV", "PIP_INDEX_URL", "UV_CACHE_DIR",
     "JAVA_HOME", "ANDROID_HOME", "GRADLE_HOME",
     "GITHUB_ACTIONS", "GITHUB_TOKEN", "GITHUB_WORKSPACE", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REPOSITORY",
     "GITHUB_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
-    "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "VERCEL", "VERCEL_ENV", "VERCEL_URL", "NETLIFY",
+    "GITLAB_CI", "VERCEL_ENV", "VERCEL_URL",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
     "GOOGLE_APPLICATION_CREDENTIALS", "GCP_PROJECT",
     "DOCKER_HOST", "DOCKER_BUILDKIT", "COMPOSE_PROJECT_NAME",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
-    "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "COLORTERM",
+    "NO_COLOR", "FORCE_COLOR",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
     "RATCHET_STATE_DIR", "RATCHET_BIN", "RATCHET_VERSION", "RATCHET_MODEL", "RATCHET_LOG",
     "RATCHET_SLOW_HOOK_MS", "RATCHET_DEADLINE_SCALE", "RATCHET_CONFIG_DIR",
@@ -1313,7 +1312,7 @@ const STANDARD_ENV_VARS: &[&str] = &[
 /// Non-env ALL_CAPS tokens (HTTP statuses, SQL terms, encoding names, exit codes).
 const NON_ENV_ALL_CAPS: &[&str] = &[
     "NOT_FOUND", "BAD_REQUEST", "INTERNAL_SERVER_ERROR", "TOO_MANY_REQUESTS", "SERVICE_UNAVAILABLE",
-    "METHOD_NOT_ALLOWED", "NO_CONTENT", "PRIMARY_KEY", "FOREIGN_KEY", "UTF_8", "ISO_8601", "SHA_256",
+    "METHOD_NOT_ALLOWED", "NO_CONTENT", "PRIMARY_KEY", "FOREIGN_KEY",
     "HTTP_OK", "HTTP_STATUS", "EXIT_SUCCESS", "EXIT_FAILURE", "EXIT_CLEAN", "EXIT_PROBLEMS",
 ];
 
@@ -1330,7 +1329,7 @@ fn is_source_file_path(token: &str) -> bool {
     SOURCE_EXTENSIONS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
 }
 
-fn resolve_existing_source_file(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<String> {
+fn resolve_existing_source_file(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<String> {
     if !is_source_file_path(token) {
         return None;
     }
@@ -1339,7 +1338,7 @@ fn resolve_existing_source_file(file: &LintFile, facts: &dyn RepoFacts, token: &
     let search: &[String] = if describes_repo(rel) { &all } else { &all[..all.len().min(1)] };
     for base in search {
         if let Some(joined) = join_rel(base, token) {
-            if !joined.is_empty() && facts.path_exists(root, &joined) {
+            if !joined.is_empty() && cached.path_exists(root, &joined) {
                 return Some(joined);
             }
         }
@@ -1355,10 +1354,10 @@ fn prohibited_symbol_context(line: &str, at: usize) -> bool {
         .any(|w| SYMBOL_PROHIBITION_WORDS.contains(&w))
 }
 
-/// Extracts `(search_ident, display_ident)` when `span` looks like a concrete
+/// The identifier to look for when `span` looks like a concrete
 /// source-code symbol (`createBillingClient()`, `useAuthSession`, `parse_config`,
 /// `BillingClient`, `BillingService::create_client()`).
-fn extract_symbol_candidate(span: &str) -> Option<(&str, &str)> {
+fn extract_symbol_candidate(span: &str) -> Option<&str> {
     let raw = span.trim().trim_end_matches(['.', ',', ';', ':']);
     if raw.is_empty() || raw.contains(['/', '\\']) {
         return None;
@@ -1422,13 +1421,8 @@ fn extract_symbol_candidate(span: &str) -> Option<(&str, &str)> {
             .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
         && !COMMON_PASCAL_TYPES.contains(&ident);
 
-    if is_camel || is_snake || is_multi_pascal {
-        return Some((ident, ident));
-    }
-    if is_call && has_lower && !COMMON_CALL_NAMES.contains(&ident) {
-        return Some((ident, ident));
-    }
-    None
+    let is_named_call = is_call && has_lower && !COMMON_CALL_NAMES.contains(&ident);
+    (is_camel || is_snake || is_multi_pascal || is_named_call).then_some(ident)
 }
 
 /// Fast word-boundary identifier lookup in a source file.
@@ -1518,9 +1512,7 @@ fn extract_env_var_candidate(span: &str) -> Option<(&str, bool)> {
 fn line_has_env_context(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains(".env")
-        || lower.contains("process.env")
         || lower.contains("std::env")
-        || lower.contains("os.environ")
         || lower.contains("os.getenv")
         || lower.contains("dotenv")
         || lower.contains("env-var")
@@ -1624,7 +1616,7 @@ fn claims_symbol_in_file(masked: &str, symbol: &std::ops::Range<usize>, source: 
 fn markdown_link_source_files<'a>(
     line: &'a str,
     file: &LintFile,
-    facts: &dyn RepoFacts,
+    cached: &Cached<'_>,
 ) -> Vec<(std::ops::Range<usize>, &'a str, String)> {
     let mut out = Vec::new();
     if !line.contains("](") {
@@ -1642,7 +1634,7 @@ fn markdown_link_source_files<'a>(
                 let clean = raw.trim_matches(['<', '>']);
                 let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
                 if let Some(tok) = path_token(path_part) {
-                    if let Some(resolved) = resolve_existing_source_file(file, facts, tok) {
+                    if let Some(resolved) = resolve_existing_source_file(file, cached, tok) {
                         // The whole `[label](target)`, so the prose around
                         // the link is read without its label.
                         let open = masked[..i].rfind('[').unwrap_or(i);
@@ -1701,7 +1693,6 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
     if file.root.is_none() || is_specimen(rel) {
         return asks;
     }
-    let facts = cached.inner;
     let listed = listed_to_create(prose);
     for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
         let sense = LineSense::of(&line.text);
@@ -1715,7 +1706,7 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
                     asks.add(file, cached, token);
                 }
             } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
-                .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
+                .filter(|token| resolve_existing_source_file(file, cached, token).is_none())
             {
                 if listed.contains(&line.line) || put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token) {
                     continue;
@@ -1735,7 +1726,6 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };
-    let facts = cached.inner;
     if is_specimen(rel) {
         return Vec::new();
     }
@@ -1778,7 +1768,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                 None => path_token(span).map(|token| (token, false)),
             } {
                 path_span_offsets.insert(at);
-                if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
+                if let Some(resolved) = resolve_existing_source_file(file, cached, token) {
                     // `src/a.rs:42` is a line of the file, not the file a
                     // symbol on the line is said to be in.
                     if !placed {
@@ -1798,7 +1788,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
         }
 
         // Also associate local source files referenced via markdown links on the same line.
-        source_files.extend(markdown_link_source_files(&line.text, file, facts));
+        source_files.extend(markdown_link_source_files(&line.text, file, cached));
 
         let mut masked_line: Option<String> = None;
         let mut masked_sense: Option<LineSense> = None;
@@ -1824,7 +1814,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                     {
                         continue;
                     }
-                    let Some((search_ident, display_ident)) = extract_symbol_candidate(span) else {
+                    let Some(ident) = extract_symbol_candidate(span) else {
                         continue;
                     };
                     let symbol = at..at + span.len();
@@ -1840,7 +1830,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                     // stale, whichever of them the sentence meant.
                     let found_any = loaded
                         .iter()
-                        .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, search_ident)));
+                        .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, ident)));
                     if !found_any {
                         let lead = span.len() - span.trim_start().len();
                         let pos = Pos::new(line.line, col_at(&line.text, at + lead));
@@ -1849,7 +1839,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                                 Code::W103,
                                 &file.file.path,
                                 pos,
-                                format!("symbol `{display_ident}` not found in `{nearest_file}`"),
+                                format!("symbol `{ident}` not found in `{nearest_file}`"),
                             )
                             .with_hint(format!("update the symbol name or check `{nearest_file}`")),
                         );
@@ -1934,7 +1924,7 @@ fn missing_link_candidates(file: &LintFile, cached: &Cached<'_>, target: &str) -
         .filter_map(|base| join_rel(&base, clean))
         .filter(|joined| !joined.is_empty())
         .collect();
-    if candidates.iter().any(|joined| cached.inner.path_exists(root, joined)) {
+    if candidates.iter().any(|joined| cached.path_exists(root, joined)) {
         return None;
     }
     Some(candidates)
@@ -2054,7 +2044,7 @@ pub(super) fn link_targets(file: &LintFile, prose: &[ProseLine]) -> Vec<LinkTarg
         }
         let masked = mask_code(&line.text);
 
-        // 1. Markdown links: `[...](target)` (excluding external URLs, anchors, placeholders).
+        // 1. Markdown links: `[...](target)` (excluding external URLs, embedded images, anchors, placeholders).
         let bytes = masked.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -2070,6 +2060,8 @@ pub(super) fn link_targets(file: &LintFile, prose: &[ProseLine]) -> Vec<LinkTarg
                         || clean.starts_with('/')
                         || clean.starts_with("mailto:")
                         || clean.starts_with("tel:")
+                        // An embedded image: long, and with many a `/` in it.
+                        || clean.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
                         || clean.contains("://")
                         || has_placeholder(clean);
                     if !skip {

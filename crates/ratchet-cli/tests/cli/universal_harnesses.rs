@@ -71,6 +71,17 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
         assert!(checks_text.contains(needle), "missing `{needle}` in doctor --json:\n{doc_json_str}");
     }
 
+    // A plugin file of an older version may not load at all, so no hook can
+    // bring it up to date: `doctor` says so and `--fix` rewrites it.
+    let plugin = ".opencode/plugins/ratchet.ts";
+    let ours = repo.read(plugin);
+    repo.write(plugin, &ours.replace("export default {", "const other = {"));
+    let outdated = "opencode hooks in .opencode/plugins/ratchet.ts were written by another version of ratchet";
+    assert!(repo.ok(&["doctor"]).contains(outdated));
+    repo.ok(&["doctor", "--fix"]);
+    assert_eq!(repo.read(plugin), ours);
+    assert!(!repo.ok(&["doctor"]).contains(outdated));
+
     // 4. `off` removes all 9 hook files; `on` restores all 9 from manifest.
     repo.ok(&["off"]);
     for rel in ALL_NINE_HOOK_FILES {

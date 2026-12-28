@@ -395,13 +395,7 @@ fn run_one(options: &Options, plan: &Plan, job: &Job<'_>) -> RunResult {
 
 fn progress_word(result: &RunResult) -> String {
     if result.status != RunStatus::Ok {
-        let status = match result.status {
-            RunStatus::SetupFailed => "setup_failed",
-            RunStatus::AgentFailed => "agent_failed",
-            RunStatus::Timeout => "timeout",
-            RunStatus::Ok => "ok",
-        };
-        return format!("{status} ({})", result.detail.as_deref().unwrap_or("no detail"));
+        return format!("{} ({})", report::status_text(result.status), result.detail.as_deref().unwrap_or("no detail"));
     }
     let targeted = || result.verdicts.iter().filter(|v| v.targeted);
     if targeted().any(|v| v.verdict == Verdict::Broke) {

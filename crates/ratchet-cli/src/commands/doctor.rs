@@ -260,6 +260,15 @@ fn check_plan_and_harnesses(
                         report.record("ok", format!("hooks block in sync (stamp {s})"));
                     } else {
                         report.record("ok", format!("{prefix} in sync (stamp {s}, {})", adapter.hooks_rel_path()));
+                        if adapter.local_hooks_differ(root, plan) {
+                            report.record(
+                                "warn",
+                                format!(
+                                    "{prefix} in {} were written by another version of ratchet; run `ratchet sync` and start a new session",
+                                    adapter.hooks_rel_path()
+                                ),
+                            );
+                        }
                     }
                 }
                 Ok(Some(s)) if is_shared => report.record(

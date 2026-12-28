@@ -513,18 +513,11 @@ fn consume_flag(command: &SimpleCommand, i: usize, scoped: &mut bool) -> usize {
 /// otherwise checks whether any freshness rule's command program basename
 /// appears as a standalone token/path basename inside `cmd`.
 pub fn could_match_any_freshness_command(plan: &Plan, cmd: &str) -> bool {
-    if cmd.is_empty() {
-        return false;
-    }
     for rule in plan.rules_of(Kind::Freshness) {
         let Some(spec) = rule.freshness() else { continue };
         for family in &spec.commands {
             let Some(first) = family.split_whitespace().next() else { continue };
-            let prog = program_of(first);
-            if prog.is_empty() {
-                continue;
-            }
-            if contains_program_word(cmd, prog) {
+            if contains_program_word(cmd, program_of(first)) {
                 return true;
             }
         }
@@ -537,6 +530,12 @@ fn is_program_word_byte(b: u8) -> bool {
 }
 
 fn contains_program_word(cmd: &str, prog: &str) -> bool {
+    any_program_word(cmd, prog, |_, _| true)
+}
+
+/// True when `accept` takes the start and end of a place where `prog` stands
+/// in `cmd` as a whole word.
+fn any_program_word(cmd: &str, prog: &str, accept: impl Fn(usize, usize) -> bool) -> bool {
     let bytes = cmd.as_bytes();
     let plen = prog.len();
     let mut start = 0;
@@ -545,7 +544,7 @@ fn contains_program_word(cmd: &str, prog: &str) -> bool {
         let end = idx + plen;
         let before_ok = idx == 0 || !is_program_word_byte(bytes[idx - 1]);
         let after_ok = end == bytes.len() || !is_program_word_byte(bytes[end]);
-        if before_ok && after_ok {
+        if before_ok && after_ok && accept(idx, end) {
             return true;
         }
         start = idx + 1;
@@ -671,36 +670,20 @@ fn stash_effect(command: &SimpleCommand) -> Option<bool> {
 pub fn redefines_family_program(line: &str, families: &[String]) -> bool {
     families.iter().any(|family| {
         let Some(first) = family.split_whitespace().next() else { return false };
-        let prog = program_of(first);
-        !prog.is_empty() && contains_program_word(line, prog) && redefines(line, prog)
+        redefines(line, program_of(first))
     })
 }
 
 fn redefines(line: &str, prog: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = line[start..].find(prog) {
-        let idx = start + rel;
-        let end = idx + prog.len();
-        let before_ok = idx == 0 || !is_program_word_byte(bytes[idx - 1]);
-        let after_ok = end == bytes.len() || !is_program_word_byte(bytes[end]);
-        if before_ok && after_ok {
-            let after = line[end..].trim_start();
-            let before = line[..idx].trim_end();
-            let function = after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'))
-                || (before.ends_with("function")
-                    && before.len().checked_sub("function".len() + 1).is_none_or(|i| !is_program_word_byte(before.as_bytes()[i])));
-            let alias = line[end..].starts_with('=') && contains_program_word(before, "alias");
-            if function || alias {
-                return true;
-            }
-        }
-        start = idx + 1;
-        while start < bytes.len() && !line.is_char_boundary(start) {
-            start += 1;
-        }
-    }
-    false
+    any_program_word(line, prog, |start, end| {
+        let after = line[end..].trim_start();
+        let before = line[..start].trim_end();
+        let function = after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'))
+            || (before.ends_with("function")
+                && before.len().checked_sub("function".len() + 1).is_none_or(|i| !is_program_word_byte(before.as_bytes()[i])));
+        let alias = line[end..].starts_with('=') && contains_program_word(before, "alias");
+        function || alias
+    })
 }
 
 fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
@@ -956,24 +939,15 @@ fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) ->
     // The agent did run the tests on this content, and either they failed
     // or the form proves nothing: say which, rather than claiming files
     // changed after the last passing run.
-    let failed_current = latest.filter(current).filter(|e| !e.success);
-    let unproven = latest.filter(current).filter(|e| e.success && !e.proves(spec.accept_scoped));
-    let (message, fix) = match (failed_current, unproven) {
-        (Some(run), _) => {
-            let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
-            let ran = sanitize(&run.command).replace('`', "'");
-            let full = sanitize(&full).replace('`', "'");
-            let message = format!(
-                "the last `{ran}` run failed. Fix the failing tests and re-run `{full}` until it passes."
-            );
-            (message, None)
-        }
-        (None, Some(run)) => {
-            let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
+    let (message, fix) = match latest.filter(current) {
+        Some(run) => {
+            let full = if run.family.is_empty() { family } else { run.family.clone() };
             let ran = sanitize(&run.command).replace('`', "'");
             let full = sanitize(&full).replace('`', "'");
             let masked = run.masked && !run.inferred_from_output;
-            let message = if masked && run.piped {
+            let message = if !run.success {
+                format!("the last `{ran}` run failed. Fix the failing tests and re-run `{full}` until it passes.")
+            } else if masked && run.piped {
                 format!(
                     "the last `{ran}` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `{full}` on its own, or keep the whole summary line with its failure count (`{full} 2>&1 | tail -20`)."
                 )
@@ -990,7 +964,7 @@ fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) ->
             };
             (message, None)
         }
-        (None, None) => {
+        None => {
             let mut vars: BTreeMap<&str, String> = BTreeMap::new();
             vars.insert("stale_files", files.clone());
             vars.insert("command", family);
@@ -1175,6 +1149,7 @@ pub fn trace_fails(
                 binary: false,
             })
             .collect(),
+        ..ChangeSet::default()
     };
     for (ts, step) in fixture.trace.iter().enumerate() {
         match step {
@@ -1227,8 +1202,6 @@ pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             timeout_secs: 2,
         });
     }
-    out.sort_unstable();
-    out.dedup();
     out
 }
 
@@ -1358,7 +1331,7 @@ mod tests {
     }
 
     fn changes(files: Vec<FileChange>) -> ChangeSet {
-        ChangeSet { base: "b".into(), head: "h".into(), files }
+        ChangeSet { base: "b".into(), head: "h".into(), files, ..ChangeSet::default() }
     }
 
     #[test]

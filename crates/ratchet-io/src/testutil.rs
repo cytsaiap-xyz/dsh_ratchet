@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use ratchet_core::types::Plan;
+
+use crate::plan::plan_from_bytes;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 const ROOT_PREFIX: &str = "ratchet-io-tests";
@@ -120,6 +124,44 @@ pub fn write(dir: &Path, rel: &str, content: &str) {
     let path = dir.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
+}
+
+/// Rules of `checks.yaml` the harness tests build their hooks from.
+pub const ACTION: &str = r#"
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Never use npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+pub const WRITE: &str = r#"
+  - id: no-env
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { write: [".env*"] }
+    message: "{{file}} is edited by hand."
+    tests: { match: [".env"], no_match: ["src/env.ts"] }
+"#;
+pub const FRESH: &str = r#"
+  - id: tests-fresh
+    kind: freshness
+    from: { source: AGENTS.md, quote: "pnpm test must pass." }
+    level: enforce
+    when: { changed: ["src/**/*.ts"] }
+    require: { commands: ["pnpm test"], accept_scoped: false }
+    message: "Run pnpm test."
+    tests:
+      - { trace: [{ edit: src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: src/a.ts }, { stop: {} }], expect: fail }
+"#;
+
+/// The plan of a `checks.yaml` with `rules`.
+pub fn plan(rules: &[&str]) -> Plan {
+    let text = format!("ratchet: 1\nchecks:\n{}", rules.concat());
+    plan_from_bytes(text.as_bytes(), &|_| None).unwrap().plan
 }
 
 /// Writes the shell script `dir/name` and returns its path. A child writes

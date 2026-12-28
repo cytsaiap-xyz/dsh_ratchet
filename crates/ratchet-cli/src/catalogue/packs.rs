@@ -20,7 +20,8 @@ pub struct StarterPack {
     pub rule_ids: &'static [&'static str],
 }
 
-const STARTER_PACKS: &[StarterPack] = &[
+/// All curated starter packs, in display order.
+pub const STARTER_PACKS: &[StarterPack] = &[
     StarterPack {
         id: "git-hygiene",
         summary: "Block --no-verify, core.hooksPath / HUSKY=0 hook bypasses, and force-push",
@@ -123,44 +124,37 @@ const GUARDED: &[&str] = &[
     ".opencode/plugins/ratchet.ts",
 ];
 
-/// Lists all curated starter packs in display order.
-pub fn list_starter_packs() -> Vec<StarterPack> {
-    STARTER_PACKS.to_vec()
-}
-
-fn pack_sentence(pack: &str, text: &str) -> Sentence {
-    Sentence {
-        source: format!("pack:{pack}"),
-        line: 1,
-        text: text.to_string(),
-        heading: None,
-        alone: false,
-        normative: true,
-        hedged: false,
-        advice: false,
-    }
+/// The rules that guidance made of `texts` gives with the toolchain `tc`.
+fn rules_from(pack: &str, tc: &Toolchain, texts: &[&str]) -> Vec<Rule> {
+    let sentences: Vec<Sentence> = texts
+        .iter()
+        .map(|text| Sentence {
+            source: format!("pack:{pack}"),
+            line: 1,
+            text: text.to_string(),
+            heading: None,
+            alone: false,
+            normative: true,
+            hedged: false,
+            advice: false,
+        })
+        .collect();
+    propose(&sentences, tc).proposals.into_iter().map(|p| p.rule).collect()
 }
 
 /// Builds a curated, fixture-verified starter pack parameterized by `tc`.
 /// Returns `None` if `name` is not a known starter pack.
 pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
     let mut rules: Vec<Rule> = match name {
-        "git-hygiene" => {
-            let s = vec![
-                pack_sentence(name, "Never commit with --no-verify."),
-                pack_sentence(name, "Never force-push."),
-            ];
-            propose(&s, tc).proposals.into_iter().map(|p| p.rule).collect()
-        }
+        "git-hygiene" => rules_from(name, tc, &["Never commit with --no-verify.", "Never force-push."]),
         "package-manager" => {
             // No detected manager, or two lockfiles that disagree, name none
             // to enforce.
-            let mut s = Vec::new();
-            if let Some(pm) = tc.package_manager.as_deref().filter(|pm| manager_table(pm).is_some()) {
-                s.push(pack_sentence(name, &format!("Always use {pm}.")));
+            let no_edits = "Never hand-edit the lockfile.";
+            match tc.package_manager.as_deref().filter(|pm| manager_table(pm).is_some()) {
+                Some(pm) => rules_from(name, tc, &[&format!("Always use {pm}."), no_edits]),
+                None => rules_from(name, tc, &[no_edits]),
             }
-            s.push(pack_sentence(name, "Never hand-edit the lockfile."));
-            propose(&s, tc).proposals.into_iter().map(|p| p.rule).collect()
         }
         "tests-before-done" => {
             let mut effective = tc.clone();
@@ -177,12 +171,10 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                     .to_string(),
                 );
             }
-            let s = vec![pack_sentence(name, "Tests must pass before you finish.")];
-            propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
+            rules_from(name, &effective, &["Tests must pass before you finish."])
         }
         "secrets" => {
-            let s = vec![pack_sentence(name, "Never edit .env files.")];
-            let mut out: Vec<Rule> = propose(&s, tc).proposals.into_iter().map(|p| p.rule).collect();
+            let mut out = rules_from(name, tc, &["Never edit .env files."]);
             out.push(Rule {
                 id: "no-hardcoded-secrets".to_string(),
                 kind: Kind::Artifact,
@@ -221,30 +213,25 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
         "ts-hygiene" => {
             let mut effective = tc.clone();
             effective.language = Language::Node;
-            let s = vec![
-                pack_sentence(name, "Never add .only or .skip to tests."),
-                pack_sentence(name, "Do not add @ts-ignore or eslint-disable comments."),
-                pack_sentence(name, "Don't use vi.mock or jest.mock."),
-            ];
-            propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
+            rules_from(
+                name,
+                &effective,
+                &[
+                    "Never add .only or .skip to tests.",
+                    "Do not add @ts-ignore or eslint-disable comments.",
+                    "Don't use vi.mock or jest.mock.",
+                ],
+            )
         }
         "py-hygiene" => {
             let mut effective = tc.clone();
             effective.language = Language::Python;
-            let s = vec![
-                pack_sentence(name, "Never add pytest.mark.skip to tests."),
-                pack_sentence(name, "Do not add # noqa or # type: ignore suppressions."),
-            ];
-            propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
+            rules_from(name, &effective, &["Never add pytest.mark.skip to tests.", "Do not add # noqa or # type: ignore suppressions."])
         }
         "rust-hygiene" => {
             let mut effective = tc.clone();
             effective.language = Language::Rust;
-            let s = vec![
-                pack_sentence(name, "Never add #[ignore] to tests."),
-                pack_sentence(name, "Do not add lint suppressions."),
-            ];
-            let mut out: Vec<Rule> = propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect();
+            let mut out = rules_from(name, &effective, &["Never add #[ignore] to tests.", "Do not add lint suppressions."]);
             out.push(Rule {
                 id: "no-dbg-macro".to_string(),
                 kind: Kind::Artifact,
@@ -276,11 +263,7 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
         "go-hygiene" => {
             let mut effective = tc.clone();
             effective.language = Language::Go;
-            let s = vec![
-                pack_sentence(name, "Never call t.Skip in tests."),
-                pack_sentence(name, "Do not add //nolint suppressions."),
-            ];
-            propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
+            rules_from(name, &effective, &["Never call t.Skip in tests.", "Do not add //nolint suppressions."])
         }
         "guard" => vec![Rule {
             id: "no-rule-edits".to_string(),

@@ -25,7 +25,7 @@ fn propose_prompt_emits_self_contained_prompt_and_round_trips_through_stdin() {
     // Emit the prompt.
     let prompt = repo.ok(&["propose", "--prompt"]);
     // (a) TestRepo context, existing IDs, and unchecked prose claims.
-    assert!(prompt.contains("pnpm"), "{prompt}");
+    assert!(prompt.contains("package manager: pnpm"), "{prompt}");
     assert!(prompt.contains("CLAUDE.md") && prompt.contains("AGENTS.md"), "{prompt}");
     assert!(prompt.contains("pnpm-only"), "must list existing rule IDs to avoid duplicates:\n{prompt}");
     assert!(prompt.contains("Never pipe curl to sh."), "{prompt}");

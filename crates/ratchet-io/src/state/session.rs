@@ -14,10 +14,11 @@ use ratchet_core::types::{
 use serde::Deserialize;
 
 use super::events::append_event;
-use super::io::{append_bytes, cut, now_secs, read_log, session_file, SESSIONS_DIR};
+use super::io::{append_bytes, append_session_line, cut, now_secs, read_log, session_file, SESSIONS_DIR};
 use crate::git::text_lines;
 
-/// Appends one entry to `sessions/<session-id>.jsonl`.
+/// Appends one entry to `sessions/<session-id>.jsonl`. A long command or
+/// subject is cut; what names rules is written whole.
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     if line.len() + 1 > MAX_APPEND_BYTES {
@@ -40,7 +41,7 @@ pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) 
         }
     }
     line.push(b'\n');
-    append_bytes(&session_file(state_dir, session_id, "jsonl"), &line)?;
+    append_session_line(&session_file(state_dir, session_id, "jsonl"), &line)?;
     if matches!(entry, SessionEntry::Deny { .. }) {
         let marker = session_file(state_dir, session_id, "pending");
         let _ = fs::write(marker, b"");
@@ -272,10 +273,6 @@ pub fn prune_sessions(state_dir: &Path, max_age_days: u64) -> Result<usize> {
     }
     Ok(removed)
 }
-
-// ---------------------------------------------------------------------------
-// Unified once-per-session deferral notices
-// ---------------------------------------------------------------------------
 
 /// Once-per-session deferral notices tracked in `sessions/<id>.jsonl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

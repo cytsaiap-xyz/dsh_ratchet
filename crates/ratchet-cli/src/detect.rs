@@ -161,17 +161,18 @@ pub fn describe_guidance(files: &[GuidanceFile]) -> String {
 }
 
 /// Main language of the repo, as far as the templates care.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
     Node,
     Rust,
     Python,
     Go,
     Java,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Toolchain {
     /// From the lockfile: pnpm, yarn, bun, npm, uv, poetry, cargo.
     pub package_manager: Option<String>,
@@ -218,7 +219,7 @@ fn js_lockfile_managers(exists: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
 /// manager is detected. `lockfile` then stays the first one found, so that
 /// a template can tell this from a repository with no lockfile
 /// ([`js_lockfiles_disagree`]).
-pub(crate) fn settle_js_lockfiles(
+fn settle_js_lockfiles(
     exists: &dyn Fn(&str) -> bool,
     rel: &dyn Fn(&str) -> String,
     package_json: Option<&serde_json::Value>,
@@ -300,7 +301,7 @@ const SCRIPT_RUNNERS: [&str; 4] = ["jest", "vitest", "mocha", "ava"];
 /// binary (`npx`, `bunx`, `pnpm exec`, `yarn`, ...), when that is one of
 /// [`SCRIPT_RUNNERS`] or `node --test`. `jest --coverage` is `jest`,
 /// `pnpm exec vitest run` is `vitest`, `tsc && jest` is none.
-pub(crate) fn test_script_runner(script: &str) -> Option<String> {
+fn test_script_runner(script: &str) -> Option<String> {
     let mut words = script.split_whitespace().skip_while(|w| {
         w.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     });
@@ -506,12 +507,6 @@ pub fn detect_toolchain(root: &Path) -> Toolchain {
     tc
 }
 
-/// Finds up to 8 directories named `migrations` under `root` (pruning test,
-/// fixture, example, and build trees).
-pub fn find_migration_dirs_for(root: &Path) -> Vec<String> {
-    find_migration_dirs(root)
-}
-
 /// Extra non-production directories pruned when scanning for DB migration dirs.
 const MIGRATION_PRUNE_DIRS: [&str; 12] = [
     "test",
@@ -528,12 +523,13 @@ const MIGRATION_PRUNE_DIRS: [&str; 12] = [
     "coverage",
 ];
 
-fn find_migration_dirs(root: &Path) -> Vec<String> {
+/// Finds up to 8 directories named `migrations` under `root` (pruning test,
+/// fixture, example, and build trees).
+pub fn find_migration_dirs(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut budget = 20_000usize;
     migration_walk(root, "", 0, &mut budget, &mut out);
     out.sort();
-    out.truncate(8);
     out
 }
 
