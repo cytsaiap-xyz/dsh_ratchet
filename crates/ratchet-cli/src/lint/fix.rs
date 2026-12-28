@@ -10,7 +10,7 @@ use ratchet_io::{paths, plan as plan_io};
 use ratchet_syntax::{guidance, skill};
 
 use crate::catalogue;
-use crate::detect::{self, Language, Toolchain};
+use crate::detect::{self, Toolchain};
 
 use super::prose::{col_at, find_absolute, mask_code};
 use super::rules::{fence_marker, visible_prose, Visible};
@@ -447,14 +447,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
                 .entry(r.clone())
                 .or_insert_with(|| detect::detect_toolchain(r))
                 .clone(),
-            None => Toolchain {
-                package_manager: None,
-                lockfile: None,
-                test_command: None,
-                test_runner: None,
-                language: Language::Unknown,
-                migration_dirs: Vec::new(),
-            },
+            None => Toolchain::default(),
         };
         let sidecar: Vec<Rule> = match &root {
             Some(r) => sidecars

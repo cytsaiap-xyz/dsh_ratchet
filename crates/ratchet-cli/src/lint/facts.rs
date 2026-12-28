@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use ratchet_core::skill::{MAX_SKILL_BYTES, SKILL_FILE_NAME};
 use ratchet_io::skills;
 
-use crate::detect::{self, Language, Toolchain};
+use crate::detect::{self, Toolchain};
 
 use super::infer_toolchain;
 
@@ -1364,14 +1364,7 @@ impl<'a> Cached<'a> {
 
     pub(super) fn toolchain(&self, root: Option<&Path>, needs_migrations: bool) -> Toolchain {
         let Some(root) = root else {
-            return Toolchain {
-                package_manager: None,
-                lockfile: None,
-                test_command: None,
-                test_runner: None,
-                language: Language::Unknown,
-                migration_dirs: Vec::new(),
-            };
+            return Toolchain::default();
         };
         let mut tc = {
             let guard = self.toolchains.lock().unwrap();

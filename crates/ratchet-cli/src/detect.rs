@@ -161,17 +161,18 @@ pub fn describe_guidance(files: &[GuidanceFile]) -> String {
 }
 
 /// Main language of the repo, as far as the templates care.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
     Node,
     Rust,
     Python,
     Go,
     Java,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Toolchain {
     /// From the lockfile: pnpm, yarn, bun, npm, uv, poetry, cargo.
     pub package_manager: Option<String>,

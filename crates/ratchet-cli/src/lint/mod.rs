@@ -502,14 +502,7 @@ fn probe_facts_dir(root: &Path, dir: &str, facts: &Cached<'_>) -> (Option<String
 /// `./mvnw test`, and `Makefile` `test:` targets).
 fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
     let Some(root) = root else {
-        return Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: None,
-            test_runner: None,
-            language: Language::Unknown,
-            migration_dirs: Vec::new(),
-        };
+        return Toolchain::default();
     };
     let (mut package_manager, mut lockfile, mut test_command, mut language) = probe_facts_dir(root, "", facts);
     if language == Language::Unknown {
