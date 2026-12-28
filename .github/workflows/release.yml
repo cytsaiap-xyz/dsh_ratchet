@@ -116,9 +116,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-26-intel
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: macos-26-intel
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -136,6 +136,10 @@ jobs:
       # lockfile, and from nothing an earlier run left behind.
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: The binary is signed (Apple chips)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: codesign --verify --strict --verbose target/aarch64-apple-darwin/release/ratchet
 
       - name: Package tarball
         if: runner.os != 'Windows'

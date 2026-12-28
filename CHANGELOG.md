@@ -4,7 +4,7 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.8.2] - 2026-12-27
+## [0.8.2] - 2026-12-28
 
 Fixes for checks that could go missing without a word. **If you use OpenCode 2, upgrade**: Ratchet did not work there before this version.
 
