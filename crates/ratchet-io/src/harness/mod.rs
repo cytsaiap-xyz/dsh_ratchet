@@ -996,7 +996,7 @@ checks:
             match id {
                 HarnessId::Claude => {
                     assert!(text.contains("\"@tool\""), "Claude wildcard tool handler should tag --pattern @tool:\n{text}");
-                    assert!(text.contains("\"timeout\": 15"), "Stop timeout should bump to 15s for command checks:\n{text}");
+                    assert!(text.contains("\"timeout\": 16"), "a Stop has the 10 s of its command check and 6 s of its own:\n{text}");
                 }
                 HarnessId::Antigravity => assert!(text.contains("\"matcher\": \".*\""), "{text}"),
                 HarnessId::Codex => assert!(text.contains("\"PreToolUse\"") && !text.contains("\"matcher\":"), "{text}"),

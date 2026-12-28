@@ -13,15 +13,14 @@ use std::time::{Duration, Instant};
 
 use ratchet_core::render;
 use ratchet_core::types::{
-    parse_post_tool_use_fast, ArtifactCheck, Event, EventKind, Finding, HookEvent, HookEventName,
-    HookOutput, Kind, Level, Plan, DENY_MAX_BYTES, STOP_MAX_BYTES,
+    parse_post_tool_use_fast, Event, EventKind, Finding, HookEvent, HookEventName,
+    HookOutput, Level, Plan, DENY_MAX_BYTES, STOP_MAX_BYTES,
 };
-use ratchet_core::freshness;
+use ratchet_core::{artifact, freshness};
 use ratchet_io::{paths, plan, settings, state, watchdog};
 use ratchet_io::state::SessionNoticeKind;
 use serde_json::Value;
 
-use crate::cmd_runner::{DEFAULT_CMD_CHECK_TIMEOUT_SECS, MAX_CMD_CHECK_TIMEOUT_SECS};
 use crate::pre_tool::pre_tool_use;
 use crate::stop::{post_tool_use, post_tool_use_failure, record_evidence, session_start, stop, PostResponse};
 use crate::translate::{
@@ -33,20 +32,24 @@ use crate::{
 };
 
 /// Internal deadline per event, after which the watchdog exits 0:
-/// SessionStart 200 ms, PreToolUse 100 ms, PostToolUse(Failure) 500 ms,
-/// Stop 1 s.
+/// SessionStart 200 ms, PreToolUse 100 ms, PostToolUse(Failure) and Stop 4 s.
+///
+/// The last two wait for `git` to tell what changed, and most of them are done
+/// in a few hundredths of a second. The time is for a large repository or a
+/// large change, where a finish rule is not decided without the answer. Both
+/// have the same, or a test run would go unrecorded where Stop then asks for
+/// one. The harness gives them 5 s or more.
 pub fn deadline_for(event: HookEventName) -> Duration {
     match event {
         HookEventName::SessionStart => Duration::from_millis(200),
         HookEventName::PreToolUse => Duration::from_millis(100),
-        HookEventName::PostToolUse | HookEventName::PostToolUseFailure => Duration::from_millis(500),
-        HookEventName::Stop => Duration::from_millis(1000),
+        HookEventName::PostToolUse | HookEventName::PostToolUseFailure | HookEventName::Stop => Duration::from_secs(4),
     }
 }
 
-/// Default slow-hook latency threshold per event (half of `deadline_for`):
-/// hooks that finish without timing out yet exceed this threshold record an
-/// `EventKind::SlowHook` event surfaced by `ratchet doctor` and `ratchet status`.
+/// Default slow-hook latency threshold per event: hooks that finish without
+/// timing out yet exceed this threshold record an `EventKind::SlowHook` event
+/// surfaced by `ratchet doctor` and `ratchet status`.
 pub fn slow_threshold_for(event: HookEventName) -> Duration {
     match event {
         HookEventName::SessionStart => Duration::from_millis(100),
@@ -112,19 +115,13 @@ pub(crate) fn settle_gate(ctx: &Ctx<'_>, elapsed: Duration) {
     }
 }
 
-/// How long a Stop may take when it needs lines of files that git may have to
-/// fetch, and how much of that `git` gets. Only a sparse checkout of a clone
-/// made with `--filter` has such files. Most remotes answer in this time, and
-/// the harness gives the hook 10 s. A plan with command checks has 2 s more
-/// than those may take, which this stays under.
-const FETCH_TOTAL: Duration = Duration::from_millis(2000);
-const FETCH_GIT: Duration = Duration::from_millis(1800);
+/// How long into a Stop `git` may fetch files for lines a rule reads, once it
+/// could not in this session. Only a sparse checkout of a clone made with
+/// `--filter` has such files. The first time it has all of the deadline.
+const SHORT_GIT: Duration = Duration::from_millis(800);
 
-/// Extends the watchdog to `FETCH_TOTAL`, and returns the deadline of the
-/// `git` that may fetch.
-pub(crate) fn fetch_deadline(ctx: &Ctx<'_>) -> Instant {
-    watchdog::extend_to(ctx.started() + FETCH_TOTAL * deadline_scale());
-    ctx.started() + FETCH_GIT * deadline_scale()
+pub(crate) fn short_deadline(ctx: &Ctx<'_>) -> Instant {
+    ctx.deadline.min(ctx.started() + SHORT_GIT * deadline_scale())
 }
 
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
@@ -459,10 +456,10 @@ pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
     }
 }
 
-/// How many more deadlines the watchdog waits for a plan of its own. With
-/// the deadline already spent, the process is gone within five of them:
-/// 500 ms for `PreToolUse`, under the 1 s the harness gives it.
-const WATCHDOG_LOAD_FACTOR: u32 = 4;
+/// How long the watchdog waits for a plan of its own. The deadline is already
+/// spent: a `PreToolUse` is gone within 500 ms and a Stop within 4.4 s, under
+/// the 1 s and 10 s the harness gives them.
+const WATCHDOG_LOAD: Duration = Duration::from_millis(400);
 /// How long the watchdog, with that plan loaded, still leaves the answer to
 /// the main thread. Calls that wait for one plan (`plan.lock`) all get it at
 /// the same moment, and the main thread then has the real answer shortly.
@@ -546,7 +543,7 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
                 opaque_deny: WATCHDOG_OPAQUE_DENY.load(Ordering::SeqCst),
             };
             if strict == Strictness::default() {
-                strict = then_grace(|| strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR));
+                strict = then_grace(|| strictness_within(WATCHDOG_LOAD * deadline_scale()));
             }
             let answer = strict.unevaluated(ev, h, "internal deadline exceeded");
             // The main thread may have answered while the plan loaded: then
@@ -1221,20 +1218,9 @@ fn prepare_session_run(
         WATCHDOG_FAIL_CLOSED.store(*fail_closed, Ordering::SeqCst);
         WATCHDOG_OPAQUE_DENY.store(plan.effective_opaque_policy() == ratchet_core::types::OpaquePolicy::Deny, Ordering::SeqCst);
         if event == HookEventName::Stop {
-            let cmd_budget_secs: u32 = plan
-                .rules_of(Kind::Artifact)
-                .filter_map(|r| match r.artifact() {
-                    Some(ArtifactCheck::Command(c)) => Some(
-                        c.timeout_secs
-                            .unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS)
-                            .clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS),
-                    ),
-                    _ => None,
-                })
-                .fold(0u32, u32::saturating_add);
-            if cmd_budget_secs > 0 {
-                let total = Duration::from_secs(u64::from(cmd_budget_secs.min(30)) + 2);
-                watchdog::extend_to(started + total);
+            let commands = artifact::stop_commands_secs(&plan);
+            if commands > 0 {
+                watchdog::extend_to(started + effective_deadline(event) + Duration::from_secs(u64::from(commands)));
             }
         }
     }

@@ -15,10 +15,6 @@ use ratchet_io::state;
 
 use crate::runtime::{cmd_slow_threshold, log_event, Ctx};
 
-/// Default timeout (seconds) for `ArtifactCheck::Command` at `Stop`.
-pub(crate) const DEFAULT_CMD_CHECK_TIMEOUT_SECS: u32 = 10;
-/// Hard upper timeout cap (seconds) for `ArtifactCheck::Command` at `Stop`.
-pub(crate) const MAX_CMD_CHECK_TIMEOUT_SECS: u32 = 10;
 /// Maximum bytes captured per stream (`stdout` / `stderr`) for command checks.
 const MAX_CMD_CAPTURE_BYTES: usize = 4096;
 /// Maximum bytes of diagnostic output snippet attached to a Stop finding.
@@ -27,7 +23,9 @@ const MAX_CMD_SNIPPET_BYTES: usize = 200;
 enum CmdCheckOutcome {
     Passed,
     Failed { code: Option<i32>, snippet: String },
-    TimedOut(u32),
+    TimedOut(Duration),
+    /// The checks before it took all the time there is.
+    NotRun,
     SpawnError(String),
 }
 
@@ -112,7 +110,10 @@ impl Guard {
     }
 }
 
-fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdCheckOutcome {
+fn run_bounded_command(root: &Path, command: &str, timeout: Duration) -> CmdCheckOutcome {
+    if timeout.is_zero() {
+        return CmdCheckOutcome::NotRun;
+    }
     #[cfg(unix)]
     let mut cmd = {
         let mut c = Command::new("sh");
@@ -140,14 +141,14 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
     let guard = Guard::of(&child);
     let out_rx = child.stdout.take().map(spawn_bounded_reader);
     let err_rx = child.stderr.take().map(spawn_bounded_reader);
-    let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs));
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
                 kill_with_children(&mut child);
-                return CmdCheckOutcome::TimedOut(timeout_secs);
+                return CmdCheckOutcome::TimedOut(timeout);
             }
             Err(e) => {
                 kill_with_children(&mut child);
@@ -167,8 +168,10 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
 }
 
 /// Runs the command checks whose scope has a change, one after the other.
-/// Returns the findings, and the ids of the rules in `shown` whose command
-/// was not run again.
+/// Each has its own time (`artifact::stop_command_secs`), and all of them
+/// together that of `artifact::stop_commands_secs`, which the watchdog and the
+/// harness wait for. Returns the findings, and the ids of the rules in `shown`
+/// whose command was not run again.
 ///
 /// `shown` holds the rules that were open at the last Stop, on the same
 /// changes and the same HEAD, and whose warning the user has seen in this session. For those a
@@ -186,18 +189,19 @@ pub(crate) fn evaluate_artifact_commands(
     let mut findings = Vec::new();
     let mut not_repeated = Vec::new();
     let plan_fail_closed = ctx.plan.has_fail_closed();
+    let all_done_by = Instant::now() + Duration::from_secs(u64::from(artifact::stop_commands_secs(ctx.plan)));
     for rule in ctx.plan.rules_of(Kind::Artifact) {
         let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
         // Respect rule scope when configured.
         if !rule.scope.paths.is_empty()
-            && !changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+            && !changes.files.iter().any(|f| artifact::scope_has_change(&rule.scope, f))
         {
             continue;
         }
         if rule.scope.paths.is_empty()
             && !rule.scope.exclude.is_empty()
             && !changes.files.is_empty()
-            && !changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+            && !changes.files.iter().any(|f| artifact::scope_has_change(&rule.scope, f))
         {
             continue;
         }
@@ -209,12 +213,10 @@ pub(crate) fn evaluate_artifact_commands(
             not_repeated.push(rule.id.clone());
             continue;
         }
-        let timeout_secs = check
-            .timeout_secs
-            .unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS)
-            .clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
+        let timeout_secs = artifact::stop_command_secs(check);
         let cmd_started = Instant::now();
-        let outcome = run_bounded_command(ctx.root, &check.command, timeout_secs);
+        let timeout = Duration::from_secs(u64::from(timeout_secs)).min(all_done_by.saturating_duration_since(cmd_started));
+        let outcome = run_bounded_command(ctx.root, &check.command, timeout);
         let cmd_elapsed = cmd_started.elapsed();
         ctx.add_cmd_elapsed(cmd_elapsed);
         if matches!(outcome, CmdCheckOutcome::Passed | CmdCheckOutcome::Failed { .. }) {
@@ -278,7 +280,14 @@ pub(crate) fn evaluate_artifact_commands(
                 });
                 continue;
             }
-            CmdCheckOutcome::TimedOut(secs) => (format!("timed out after {secs}s"), format!("timed out after {secs}s")),
+            CmdCheckOutcome::TimedOut(after) => {
+                let ended = format!("timed out after {}s", after.as_secs_f32().round());
+                (ended.clone(), ended)
+            }
+            CmdCheckOutcome::NotRun => {
+                let ended = "was not run: the checks before it took all the time there is".to_owned();
+                (ended.clone(), ended)
+            }
             CmdCheckOutcome::SpawnError(err) => (format!("failed to start: {err}"), format!("failed to run command: {err}")),
         };
         if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
@@ -304,4 +313,21 @@ pub(crate) fn evaluate_artifact_commands(
         }
     }
     (findings, not_repeated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A check gets the time that is left, down to none: then it is not run.
+    #[test]
+    fn a_check_ends_when_its_time_is_up() {
+        let dir = std::env::temp_dir();
+        assert!(matches!(run_bounded_command(&dir, "exit 0", Duration::ZERO), CmdCheckOutcome::NotRun));
+        assert!(matches!(run_bounded_command(&dir, "exit 0", Duration::from_secs(20)), CmdCheckOutcome::Passed));
+        let long = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
+        let started = Instant::now();
+        assert!(matches!(run_bounded_command(&dir, long, Duration::from_millis(200)), CmdCheckOutcome::TimedOut(_)));
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
 }

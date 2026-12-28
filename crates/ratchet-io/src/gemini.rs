@@ -61,7 +61,7 @@ use crate::harness::json_store::{
     shared_json_file_differs, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, stop_timeout_secs, SyncReport};
 
 /// The settings file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".gemini/settings.json";
@@ -82,7 +82,7 @@ pub const READ_MATCHER: &str = "read_file|read_many_files|Read|view_file";
 /// Gemini CLI hook timeouts are specified in milliseconds.
 const START_TIMEOUT_MS: u32 = 5_000;
 const TOOL_TIMEOUT_MS: u32 = 5_000;
-const STOP_TIMEOUT_MS: u32 = 15_000;
+const STOP_TIMEOUT_SECS: u32 = 15;
 
 const CREATED_MARKER: &str = "gemini-hooks-created";
 const DIR_CREATED_MARKER: &str = "gemini-hooks-dir-created";
@@ -237,7 +237,7 @@ fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str, force_session_sta
             "AfterAgent",
             json!({
                 "matcher": "*",
-                "hooks": [handler("ratchet-after-agent", "AfterAgent", STOP_TIMEOUT_MS)],
+                "hooks": [handler("ratchet-after-agent", "AfterAgent", 1000 * stop_timeout_secs(&specs, STOP_TIMEOUT_SECS))],
             }),
         ));
         count += 1;

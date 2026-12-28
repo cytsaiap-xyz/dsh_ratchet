@@ -25,7 +25,7 @@ use crate::harness::json_store::{
     strip_nested_handlers, sync_json_file, shared_json_file_differs, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{self, handlers_for, has_handler, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, has_handler, hook_stamp, stop_timeout_secs, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".codex/hooks.json";
@@ -232,7 +232,7 @@ fn entries_for(
         count += 1;
     }
     if has(HookEventName::Stop, &[]) {
-        out.push(("Stop", json!({ "hooks": [handler(HookEventName::Stop, STOP_TIMEOUT_SECS)] })));
+        out.push(("Stop", json!({ "hooks": [handler(HookEventName::Stop, stop_timeout_secs(&specs, STOP_TIMEOUT_SECS))] })));
         count += 1;
     }
     (out, count)
