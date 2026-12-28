@@ -680,7 +680,7 @@ mod tests {
         let p = catalogue::propose(&sentences, &tc);
         let selected = vec![true; p.proposals.len()];
         let claude_det = DetectedHarnesses {
-            reasons: BTreeMap::from([(HarnessId::Claude, vec![".claude/"])]),
+            reasons: BTreeMap::from([(HarnessId::Claude, vec![".claude/".to_string()])]),
         };
         let screen = render_screen(
             &files,
@@ -720,7 +720,7 @@ Harnesses: claude (.claude/)
         );
 
         let agy_det = DetectedHarnesses {
-            reasons: BTreeMap::from([(HarnessId::Antigravity, vec![".agents/"])]),
+            reasons: BTreeMap::from([(HarnessId::Antigravity, vec![".agents/".to_string()])]),
         };
         let agy_screen = render_screen(
             &files,

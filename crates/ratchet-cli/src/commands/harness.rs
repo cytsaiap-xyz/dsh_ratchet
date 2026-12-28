@@ -125,7 +125,7 @@ impl Manifest {
 /// Detected (or explicitly selected) harnesses mapped to why each was chosen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DetectedHarnesses {
-    pub reasons: BTreeMap<HarnessId, Vec<&'static str>>,
+    pub reasons: BTreeMap<HarnessId, Vec<String>>,
 }
 
 impl DetectedHarnesses {
@@ -156,40 +156,6 @@ impl DetectedHarnesses {
             })
             .collect::<Vec<_>>()
             .join(", ")
-    }
-}
-
-/// Formats repo directory markers with a trailing `/` for readable output.
-fn display_repo_marker(marker: &'static str) -> &'static str {
-    match marker {
-        ".claude" => ".claude/",
-        ".agents" => ".agents/",
-        ".agent" => ".agent/",
-        ".codex" => ".codex/",
-        ".cursor" => ".cursor/",
-        ".gemini" => ".gemini/",
-        ".amp" => ".amp/",
-        ".github/instructions" => ".github/instructions/",
-        ".github/hooks" => ".github/hooks/",
-        ".opencode" => ".opencode/",
-        ".windsurf" => ".windsurf/",
-        other => other,
-    }
-}
-
-fn path_binary_reason(bin: &str) -> &'static str {
-    match bin {
-        "claude" => "claude on PATH",
-        "agy" => "agy on PATH",
-        "codex" => "codex on PATH",
-        "cursor" => "cursor on PATH",
-        "cursor-agent" => "cursor-agent on PATH",
-        "gemini" => "gemini on PATH",
-        "amp" => "amp on PATH",
-        "copilot" => "copilot on PATH",
-        "opencode" => "opencode on PATH",
-        "windsurf" => "windsurf on PATH",
-        _ => "on PATH",
     }
 }
 
@@ -262,7 +228,7 @@ pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) 
     for &adapter in harness::all() {
         let id = adapter.id();
         if manifest.has_harness(id) || adapter.stamp(root).ok().flatten().is_some() {
-            installed.insert(id, vec!["installed"]);
+            installed.insert(id, vec!["installed".to_string()]);
         }
     }
     if !installed.is_empty() {
@@ -271,10 +237,11 @@ pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) 
 
     let mut markers = BTreeMap::new();
     for &adapter in harness::all() {
-        let found: Vec<&'static str> = adapter
+        // A directory with a trailing `/`, for readable output.
+        let found: Vec<String> = adapter
             .detect_in_repo(root)
             .into_iter()
-            .map(display_repo_marker)
+            .map(|marker| if root.join(marker).is_dir() { format!("{marker}/") } else { marker.to_string() })
             .collect();
         if !found.is_empty() {
             markers.insert(adapter.id(), found);
@@ -292,7 +259,7 @@ pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) 
             .copied()
             .find(|bin| binary_on_path_in(bin, path_env))
         {
-            on_path.insert(adapter.id(), vec![path_binary_reason(bin)]);
+            on_path.insert(adapter.id(), vec![format!("{bin} on PATH")]);
         }
     }
     if !on_path.is_empty() {
@@ -300,7 +267,7 @@ pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) 
     }
 
     let mut fallback = BTreeMap::new();
-    fallback.insert(HarnessId::Claude, vec!["default"]);
+    fallback.insert(HarnessId::Claude, vec!["default".to_string()]);
     DetectedHarnesses { reasons: fallback }
 }
 
@@ -316,7 +283,7 @@ pub(crate) fn resolve_targets(root: &Path, harness_spec: Option<&str>) -> Result
     let ids = HarnessId::parse_list(spec)?;
     let mut reasons = BTreeMap::new();
     for id in ids {
-        reasons.insert(id, vec!["--harness"]);
+        reasons.insert(id, vec!["--harness".to_string()]);
     }
     Ok(DetectedHarnesses { reasons })
 }
@@ -557,7 +524,7 @@ mod tests {
         fs::create_dir_all(dir.join(".agents")).unwrap();
         let det = detect_harnesses_with_path(&dir, None);
         assert_eq!(det.targets(), BTreeSet::from([HarnessId::Antigravity]));
-        assert_eq!(det.reasons.get(&HarnessId::Antigravity), Some(&vec![".agents/"]));
+        assert_eq!(det.reasons.get(&HarnessId::Antigravity), Some(&vec![".agents/".to_string()]));
 
         let dir2 = std::env::temp_dir().join(format!("ratchet-harness-gemini-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir2);
@@ -565,7 +532,7 @@ mod tests {
         fs::write(dir2.join("GEMINI.md"), "# rules\n").unwrap();
         let det2 = detect_harnesses_with_path(&dir2, None);
         assert_eq!(det2.targets(), BTreeSet::from([HarnessId::Gemini]));
-        assert_eq!(det2.reasons.get(&HarnessId::Gemini), Some(&vec!["GEMINI.md"]));
+        assert_eq!(det2.reasons.get(&HarnessId::Gemini), Some(&vec!["GEMINI.md".to_string()]));
 
         let dir3 = std::env::temp_dir().join(format!("ratchet-harness-both-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir3);
@@ -586,8 +553,8 @@ mod tests {
         fs::write(dir4.join(".cursorrules"), "Use pnpm.\n").unwrap();
         let det4 = detect_harnesses_with_path(&dir4, None);
         assert_eq!(det4.targets(), BTreeSet::from([HarnessId::Codex, HarnessId::Cursor]));
-        assert_eq!(det4.reasons.get(&HarnessId::Codex), Some(&vec![".codex/"]));
-        assert_eq!(det4.reasons.get(&HarnessId::Cursor), Some(&vec![".cursorrules"]));
+        assert_eq!(det4.reasons.get(&HarnessId::Codex), Some(&vec![".codex/".to_string()]));
+        assert_eq!(det4.reasons.get(&HarnessId::Cursor), Some(&vec![".cursorrules".to_string()]));
 
         let combo = resolve_targets(&dir4, Some("claude,cursor,amp,opencode")).unwrap();
         assert_eq!(
