@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::one_line;
 use crate::spec::{Agent, ModelSpec, StreamFormat};
 
 /// Which hooks file a sandbox gets for a driver.
@@ -384,15 +385,6 @@ pub fn agent_command(spec: &ModelSpec, task: &str, sandbox: &Path) -> AgentComma
             AgentCommand { program: PathBuf::from(&config.program), args, env }
         }
     }
-}
-
-fn one_line(text: &str, max: usize) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut end = flat.len().min(max);
-    while !flat.is_char_boundary(end) {
-        end -= 1;
-    }
-    flat[..end].to_owned()
 }
 
 fn add_opt_u64(slot: &mut Option<u64>, val: Option<u64>) {
