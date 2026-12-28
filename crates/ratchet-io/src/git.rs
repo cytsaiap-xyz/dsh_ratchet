@@ -15,7 +15,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
@@ -773,46 +772,14 @@ fn is_sparse_index(index: &Path) -> bool {
     end().is_ok_and(|end: Vec<u8>| end.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"))
 }
 
-/// Fast non-cryptographic hasher for internal git index path lookups
-/// (not exposed to untrusted network keys).
-#[derive(Default, Clone, Copy)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-    fn build_hasher(&self) -> FastHasher {
-        FastHasher(0xcbf29ce484222325)
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
-    }
-}
-
-type FastSet<T> = HashSet<T, FastBuildHasher>;
-
 /// Scans one tracked directory `abs_dir` (whose repo-relative path is in
 /// `rel_buf`), pushing tracked subdirectories to `next_dirs`, untracked
 /// subdirectories to `untracked_dirs`, and untracked files to `untracked_files`.
 fn scan_tracked_dir(
     abs_dir: &Path,
     rel_buf: &mut Vec<u8>,
-    tracked_files: &FastSet<&[u8]>,
-    tracked_dirs: &FastSet<&[u8]>,
+    tracked_files: &HashSet<&[u8]>,
+    tracked_dirs: &HashSet<&[u8]>,
     next_dirs: &mut Vec<(PathBuf, Vec<u8>)>,
     untracked_files: &mut Vec<String>,
     untracked_dirs: &mut Vec<String>,
@@ -862,8 +829,8 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     }
 
     let est_files = (cached.stdout.len() / 64).max(64);
-    let mut tracked_files: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files, FastBuildHasher);
-    let mut tracked_dirs: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files / 4, FastBuildHasher);
+    let mut tracked_files: HashSet<&[u8]> = HashSet::with_capacity(est_files);
+    let mut tracked_dirs: HashSet<&[u8]> = HashSet::with_capacity(est_files / 4);
     let mut gitignores: Vec<&[u8]> = Vec::new();
     for path in cached.stdout.split(|b| *b == 0) {
         if path.is_empty() {
