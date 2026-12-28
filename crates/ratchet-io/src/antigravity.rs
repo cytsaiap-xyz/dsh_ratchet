@@ -41,7 +41,7 @@ use crate::harness::json_store::{
     target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_FILE: &str = ".agents/hooks.json";
@@ -126,11 +126,7 @@ fn hooks_entry_inner(
     force_session_start: bool,
 ) -> Option<(Value, usize)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let flat = |event: HookEventName, timeout: u32| {
         json!([{ "command": command_line(binary, event, stamp), "timeout": timeout }])
     };

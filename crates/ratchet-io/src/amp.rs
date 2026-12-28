@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ratchet_core::types::{HookEventName, Plan};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The generated plugin path, relative to the repo root.
@@ -102,12 +102,7 @@ fn render_plugin_inner(
     force_session_start: bool,
 ) -> Option<(String, usize)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
 
     let has_session_start = force_session_start || has(HookEventName::SessionStart, &[]);
     let has_pre_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse);

@@ -45,7 +45,7 @@ use crate::harness::json_store::{
     remove_json_file, strip_flat_entries, sync_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".github/hooks/ratchet.json";
@@ -134,12 +134,7 @@ fn entry_binary(entry: &Value) -> Option<String> {
 
 fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool) -> Vec<(&'static str, Value)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let item = |event: &str, timeout: u32| {
         json!({
             "type": "command",

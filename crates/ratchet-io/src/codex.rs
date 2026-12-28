@@ -25,7 +25,7 @@ use crate::harness::json_store::{
     strip_nested_handlers, sync_json_file, shared_json_file_differs, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".codex/hooks.json";
@@ -154,12 +154,7 @@ fn entries_for(
     force_session_start: bool,
 ) -> (Vec<(&'static str, Value)>, usize) {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let handler = |event: HookEventName, timeout: u32| {
         let cmd = match binary {
             Some(bin) => command_line(bin, event, stamp),

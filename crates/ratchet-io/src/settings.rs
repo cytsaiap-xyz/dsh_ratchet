@@ -180,6 +180,14 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
     handlers
 }
 
+/// True when `specs` has a handler for `event`: any one, or one whose matcher
+/// is in `tools` when that is not empty.
+pub(crate) fn has_handler(specs: &[HandlerSpec], event: HookEventName, tools: &[&str]) -> bool {
+    specs
+        .iter()
+        .any(|h| h.event == event && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m))))
+}
+
 /// Structural 16-hex stamp of the hook configuration required by `plan`.
 ///
 /// Covers the canonical `handlers_for(plan)` (events, matchers, `if` filters,

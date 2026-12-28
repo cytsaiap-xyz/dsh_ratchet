@@ -60,7 +60,7 @@ use crate::harness::json_store::{
     target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".cursor/hooks.json";
@@ -151,12 +151,7 @@ fn entry_binary(entry: &Value) -> Option<String> {
 /// Pure: builds the `(cursor_event, hook_entry)` pairs for `plan`.
 fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str, force_session_start: bool) -> Vec<(&'static str, Value)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
     let fail_closed = plan.has_fail_closed();
     let item = |event: HookEventName, timeout: u32, matcher: Option<&str>| {
         let mut map = Map::new();

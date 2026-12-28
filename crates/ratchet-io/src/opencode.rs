@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ratchet_core::types::{HookEventName, Plan};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The generated plugin path, relative to the repo root.
@@ -207,12 +207,7 @@ const V2_AFTER: &str = r#"    await ctx.tool.hook("execute.after", async (event:
 /// and `stamp`, returning `None` when no pre/post tool hooks are needed.
 pub fn render_plugin(plan: &Plan, binary: &str, stamp: &str) -> Option<(String, usize)> {
     let specs = handlers_for(plan);
-    let has = |event: HookEventName, tools: &[&str]| {
-        specs.iter().any(|h| {
-            h.event == event
-                && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
-        })
-    };
+    let has = |event: HookEventName, tools: &[&str]| has_handler(&specs, event, tools);
 
     let has_start = specs.iter().any(|h| h.event == HookEventName::SessionStart);
     let has_pre_tool = has_start || specs.iter().any(|h| h.event == HookEventName::PreToolUse);
