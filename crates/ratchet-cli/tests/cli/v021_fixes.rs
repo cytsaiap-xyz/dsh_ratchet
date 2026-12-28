@@ -1,18 +1,11 @@
 //! Fixes of 0.2.1, each driven through the binary the way a user or a
 //! harness reaches it. A hook payload always arrives on a pipe.
 
-use std::path::Path;
-
 use crate::common::{Out, TestRepo};
 
 /// A guidance file with one enforced `when: run` rule made of `body` lines.
 fn run_rule(id: &str, sentence: &str, body: &str) -> String {
     format!("# Rules\n\n## {id}\n\n{sentence}\n\n```rule\nwhen: run\nlevel: enforce\n{body}```\n")
-}
-
-#[allow(dead_code)]
-fn exists(path: &Path) -> bool {
-    path.symlink_metadata().is_ok()
 }
 
 #[test]
@@ -154,7 +147,7 @@ mod links {
         let baseline = dir.run(&["baseline", "--reason", "adopting"]);
         assert_ne!(baseline.code, 0, "{}", baseline.stdout);
         assert!(baseline.stderr.contains(".ratchet/lint-baseline.json is reached through a symbolic link out"), "{}", baseline.stderr);
-        assert!(!exists(&out.join("lint-baseline.json")));
+        assert!(out.join("lint-baseline.json").symlink_metadata().is_err());
         // The linked file is not parsed: none of its keys is named.
         for args in [&["lint"][..], &["status"], &["check"]] {
             let ran = dir.run(args);
@@ -267,10 +260,7 @@ fn a_lint_report_in_actions_is_kept_apart_from_workflow_commands() {
 #[test]
 fn a_check_report_in_actions_is_kept_apart_from_workflow_commands() {
     let dir = TestRepo::resolved("v021", "commands-check");
-    dir.write(
-        "AGENTS.md",
-        "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n",
-    );
+    dir.write("AGENTS.md", NO_TODO);
     dir.write("src/a.rs", "fn a() {}\n");
     dir.commit("base");
     // The name of a changed file is the author's to choose.

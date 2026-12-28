@@ -6,42 +6,15 @@
 //! - Gap 6: Pre-write content scanning (`pattern:` on `when: write`) and `check: { command: ... }`
 //!   in `ratchet check` (worktree, `--staged`, `--ci`) and `Stop`.
 
-use crate::common::{Out, TestRepo};
+use crate::common::TestRepo;
 
-struct Repo(TestRepo);
-
-impl Repo {
-    fn new(name: &str) -> Self {
-        Self(TestRepo::new("v012", name))
-    }
-
-    fn hook(&self, event: &str, extra_args: &[&str], stdin_json: &str) -> Out {
-        self.0.hook_raw(event, extra_args, stdin_json, &[])
-    }
-
-    fn commit_all(&self, msg: &str) {
-        self.0.commit(msg);
-    }
-}
-
-impl std::ops::Deref for Repo {
-    type Target = TestRepo;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-fn stdout(out: &Out) -> &str {
-    &out.stdout
-}
-
-fn stderr(out: &Out) -> &str {
-    &out.stderr
+fn new_repo(name: &str) -> TestRepo {
+    TestRepo::new("v012", name)
 }
 
 #[test]
 fn try_covers_shell_writes_opaque_read_tool_and_write_content() {
-    let repo = Repo::new("try-all");
+    let repo = new_repo("try-all");
     repo.write(
         "CLAUDE.md",
         "\
@@ -114,46 +87,46 @@ bad: src/config.ts
 ",
     );
     repo.write("src/config.ts", "export const ok = true;\n");
-    repo.commit_all("init");
+    repo.commit("init");
 
     // `ratchet test` evaluates inline fixtures for when: read and when: tool too.
     let test_out = repo.run(&["test"]);
-    assert_eq!(test_out.code, 0, "test failed:\n{}\n{}", stdout(&test_out), stderr(&test_out));
+    assert_eq!(test_out.code, 0, "test failed:\n{}\n{}", test_out.stdout, test_out.stderr);
 
     // Gap 1: Bash redirect & tee into protected .env via `ratchet try`.
     let out = repo.run(&["try", "--json", "echo SECRET=1 > .env"]);
-    assert_eq!(out.code, 1, "stdout: {}\nstderr: {}", stdout(&out), stderr(&out));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out)).unwrap();
+    assert_eq!(out.code, 1, "stdout: {}\nstderr: {}", out.stdout, out.stderr);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v["mode"], "command");
     assert_eq!(v["decision"], "deny");
     assert_eq!(v["findings"][0]["rule_id"], "protect-env");
 
     let out_tee = repo.run(&["try", "echo x | tee .env"]);
-    assert_eq!(out_tee.code, 1, "{}", stdout(&out_tee));
-    assert!(stdout(&out_tee).contains("protect-env"), "{}", stdout(&out_tee));
+    assert_eq!(out_tee.code, 1, "{}", out_tee.stdout);
+    assert!(out_tee.stdout.contains("protect-env"), "{}", out_tee.stdout);
 
     let out_example = repo.run(&["try", "echo FOO=bar > .env.example"]);
-    assert_eq!(out_example.code, 0, "{}", stdout(&out_example));
-    assert!(stdout(&out_example).starts_with("allow"), "{}", stdout(&out_example));
+    assert_eq!(out_example.code, 0, "{}", out_example.stdout);
+    assert!(out_example.stdout.starts_with("allow"), "{}", out_example.stdout);
 
     // Gap 2: Opaque Bash command under `on_opaque: ask` -> decision "ask" (exit 0).
     let out_opaque = repo.run(&["try", "--json", "$DYNAMIC_CMD arg"]);
-    assert_eq!(out_opaque.code, 0, "{}", stdout(&out_opaque));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_opaque)).unwrap();
+    assert_eq!(out_opaque.code, 0, "{}", out_opaque.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_opaque.stdout).unwrap();
     assert_eq!(v["decision"], "ask");
     assert_eq!(v["findings"][0]["rule_id"], "opaque-command");
 
     // Gap 5: `--read` matches `when: read` rules.
     let out_read_hit = repo.run(&["try", "--read", ".env", "--json"]);
-    assert_eq!(out_read_hit.code, 1, "{}", stdout(&out_read_hit));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_read_hit)).unwrap();
+    assert_eq!(out_read_hit.code, 1, "{}", out_read_hit.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_read_hit.stdout).unwrap();
     assert_eq!(v["mode"], "read");
     assert_eq!(v["decision"], "deny");
     assert_eq!(v["findings"][0]["rule_id"], "no-secret-reads");
 
     let out_read_ok = repo.run(&["try", "--read", ".env.example"]);
-    assert_eq!(out_read_ok.code, 0, "{}", stdout(&out_read_ok));
-    assert!(stdout(&out_read_ok).contains("file not read"), "{}", stdout(&out_read_ok));
+    assert_eq!(out_read_ok.code, 0, "{}", out_read_ok.stdout);
+    assert!(out_read_ok.stdout.contains("file not read"), "{}", out_read_ok.stdout);
 
     // Gap 5: `--tool` + `--args` matches `when: tool` rules.
     let out_tool_hit = repo.run(&[
@@ -164,8 +137,8 @@ bad: src/config.ts
         r#"{"sql":"DROP TABLE users"}"#,
         "--json",
     ]);
-    assert_eq!(out_tool_hit.code, 0, "{}", stdout(&out_tool_hit));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_tool_hit)).unwrap();
+    assert_eq!(out_tool_hit.code, 0, "{}", out_tool_hit.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_tool_hit.stdout).unwrap();
     assert_eq!(v["mode"], "tool");
     assert_eq!(v["decision"], "ask");
     assert_eq!(v["findings"][0]["rule_id"], "no-prod-mcp");
@@ -177,13 +150,13 @@ bad: src/config.ts
         "--args",
         r#"{"sql":"SELECT 1"}"#,
     ]);
-    assert_eq!(out_tool_safe.code, 0, "{}", stdout(&out_tool_safe));
-    assert!(stdout(&out_tool_safe).contains("allow") && stdout(&out_tool_safe).contains("tool not invoked"));
+    assert_eq!(out_tool_safe.code, 0, "{}", out_tool_safe.stdout);
+    assert!(out_tool_safe.stdout.contains("allow") && out_tool_safe.stdout.contains("tool not invoked"));
 
     // Gap 6: `--write` without `--content` does not false-positive on `content_pattern` rules,
     // while `--write` with `--content` catches the secret.
     let out_write_no_content = repo.run(&["try", "--write", "src/config.ts"]);
-    assert_eq!(out_write_no_content.code, 0, "{}", stdout(&out_write_no_content));
+    assert_eq!(out_write_no_content.code, 0, "{}", out_write_no_content.stdout);
 
     let out_write_secret = repo.run(&[
         "try",
@@ -193,8 +166,8 @@ bad: src/config.ts
         "const key = 'AKIAIOSFODNN7EXAMPLE';",
         "--json",
     ]);
-    assert_eq!(out_write_secret.code, 1, "{}", stdout(&out_write_secret));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_write_secret)).unwrap();
+    assert_eq!(out_write_secret.code, 1, "{}", out_write_secret.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_write_secret.stdout).unwrap();
     assert_eq!(v["mode"], "write");
     assert_eq!(v["decision"], "deny");
     assert_eq!(v["findings"][0]["rule_id"], "no-aws-keys");
@@ -202,7 +175,7 @@ bad: src/config.ts
 
 #[test]
 fn check_executes_artifact_command_checks_in_worktree_staged_and_ci() {
-    let repo = Repo::new("check-cmd");
+    let repo = new_repo("check-cmd");
     repo.write(
         "CLAUDE.md",
         "\
@@ -223,28 +196,28 @@ say: Custom linter failed.
     );
     repo.write("src/app.ts", "export const ok = 1;\n");
     repo.write("docs/notes.md", "hello\n");
-    repo.commit_all("base");
+    repo.commit("base");
 
     // 1. Out-of-scope change (docs/notes.md only) -> command check skipped, clean.
     repo.write("docs/notes.md", "updated\n");
     let out = repo.run(&["check", "--json"]);
-    assert_eq!(out.code, 0, "{}", stdout(&out));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out)).unwrap();
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v["summary"]["enforce"], 0);
 
     // 2. In-scope violation in worktree -> command check runs and reports rule_id, exit code, and snippet.
     repo.write("src/app.ts", "export const bad = 'FORBIDDEN';\n");
     let out_wt = repo.run(&["check"]);
-    assert_eq!(out_wt.code, 1, "{}", stdout(&out_wt));
-    let wt_text = stdout(&out_wt);
+    assert_eq!(out_wt.code, 1, "{}", out_wt.stdout);
+    let wt_text = &out_wt.stdout;
     assert!(
         wt_text.contains("ts-lint-cmd") && wt_text.contains("exit 7") && wt_text.contains("found FORBIDDEN token"),
         "{wt_text}"
     );
 
     let out_wt_json = repo.run(&["check", "--json"]);
-    assert_eq!(out_wt_json.code, 1, "{}", stdout(&out_wt_json));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_wt_json)).unwrap();
+    assert_eq!(out_wt_json.code, 1, "{}", out_wt_json.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_wt_json.stdout).unwrap();
     assert_eq!(v["summary"]["enforce"], 1);
     assert_eq!(v["findings"][0]["rule_id"], "ts-lint-cmd");
     assert!(v["findings"][0]["message"].as_str().unwrap().contains("exit 7"));
@@ -253,31 +226,31 @@ say: Custom linter failed.
     // 3. Staged mode (`ratchet check --staged`).
     repo.git(&["add", "src/app.ts"]);
     let out_staged = repo.run(&["check", "--staged", "--json"]);
-    assert_eq!(out_staged.code, 1, "{}", stdout(&out_staged));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_staged)).unwrap();
+    assert_eq!(out_staged.code, 1, "{}", out_staged.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_staged.stdout).unwrap();
     assert_eq!(v["mode"], "staged");
     assert_eq!(v["summary"]["enforce"], 1);
     assert_eq!(v["findings"][0]["rule_id"], "ts-lint-cmd");
 
     // 4. CI mode (`ratchet check --ci --base HEAD~1`).
-    repo.commit_all("introduce forbidden token");
+    repo.commit("introduce forbidden token");
     let out_ci = repo.run(&["check", "--ci", "--base", "HEAD~1", "--json"]);
-    assert_eq!(out_ci.code, 1, "{}", stdout(&out_ci));
-    let v: serde_json::Value = serde_json::from_str(stdout(&out_ci)).unwrap();
+    assert_eq!(out_ci.code, 1, "{}", out_ci.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out_ci.stdout).unwrap();
     assert_eq!(v["mode"], "ci");
     assert_eq!(v["summary"]["enforce"], 1);
     assert_eq!(v["findings"][0]["rule_id"], "ts-lint-cmd");
 
     // 5. Fix the file and re-commit -> CI passes cleanly.
     repo.write("src/app.ts", "export const ok = 2;\n");
-    repo.commit_all("fix forbidden token");
+    repo.commit("fix forbidden token");
     let out_ci_ok = repo.run(&["check", "--ci", "--base", "HEAD~2", "--json"]);
-    assert_eq!(out_ci_ok.code, 0, "{}\n{}", stdout(&out_ci_ok), stderr(&out_ci_ok));
+    assert_eq!(out_ci_ok.code, 0, "{}\n{}", out_ci_ok.stdout, out_ci_ok.stderr);
 }
 
 #[test]
 fn check_command_enforces_timeout() {
-    let repo = Repo::new("check-timeout");
+    let repo = new_repo("check-timeout");
     repo.write(
         "CLAUDE.md",
         "\
@@ -295,28 +268,28 @@ say: Check must stay fast.
 ```
 ",
     );
-    repo.commit_all("base");
+    repo.commit("base");
 
     let started = std::time::Instant::now();
     let out = repo.run(&["check", "--json"]);
     let elapsed = started.elapsed();
-    assert_eq!(out.code, 1, "{}", stdout(&out));
+    assert_eq!(out.code, 1, "{}", out.stdout);
     assert!(
         elapsed < std::time::Duration::from_secs(3),
         "timeout hung waiting for forked child: elapsed={elapsed:?}"
     );
-    let v: serde_json::Value = serde_json::from_str(stdout(&out)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v["findings"][0]["rule_id"], "slow-cmd");
     assert!(
         v["findings"][0]["message"].as_str().unwrap().contains("timed out after 1s"),
         "{}",
-        stdout(&out)
+        out.stdout
     );
 }
 
 #[test]
 fn pre_tool_use_and_approve_cover_shell_writes_opaque_read_tool_and_write_content() {
-    let repo = Repo::new("hook-e2e");
+    let repo = new_repo("hook-e2e");
     repo.write(
         "CLAUDE.md",
         "\
@@ -388,23 +361,14 @@ bad: src/config.ts
 ",
     );
     repo.write("src/config.ts", "export const ok = true;\n");
-    repo.commit_all("init");
+    repo.commit("init");
 
     let cwd = repo.path().display().to_string();
 
     // Gap 1: PreToolUse Bash redirect into .env is denied, then approved via `ratchet approve`.
-    let bash_write = serde_json::json!({
-        "session_id": "s1",
-        "cwd": cwd,
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_use_id": "tu-1",
-        "tool_input": { "command": "echo SECRET=1 > .env" }
-    })
-    .to_string();
-    let out = repo.hook("PreToolUse", &[], &bash_write);
-    assert_eq!(out.code, 0, "stderr: {}", stderr(&out));
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out)).unwrap();
+    let out = repo.pre_bash("echo SECRET=1 > .env", "tu-1");
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let resp: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -413,34 +377,25 @@ bad: src/config.ts
 
     // One-shot approve via `ratchet approve --write .env` allows the shell write once (and shows waived in `try`).
     let app = repo.run(&["approve", "--write", ".env"]);
-    assert_eq!(app.code, 0, "{}\n{}", stdout(&app), stderr(&app));
+    assert_eq!(app.code, 0, "{}\n{}", app.stdout, app.stderr);
     let try_waived = repo.run(&["try", "--json", "echo SECRET=1 > .env"]);
-    assert_eq!(try_waived.code, 0, "{}", stdout(&try_waived));
-    let tv: serde_json::Value = serde_json::from_str(stdout(&try_waived)).unwrap();
+    assert_eq!(try_waived.code, 0, "{}", try_waived.stdout);
+    let tv: serde_json::Value = serde_json::from_str(&try_waived.stdout).unwrap();
     assert_eq!(tv["decision"], "allow");
     assert_eq!(tv["findings"][0]["waived"], true);
 
-    let out_allowed = repo.hook("PreToolUse", &[], &bash_write);
+    let out_allowed = repo.pre_bash("echo SECRET=1 > .env", "tu-1");
     assert_eq!(out_allowed.code, 0);
-    let allowed_out = stdout(&out_allowed);
+    let allowed_out = &out_allowed.stdout;
     assert!(
         allowed_out.contains("allowed once via approval") && !allowed_out.contains("\"deny\""),
         "expected waiver allow: {allowed_out}"
     );
 
     // Gap 2: Opaque command denied under `on_opaque: deny`, then approved with `ratchet approve` (no args).
-    let opaque_call = serde_json::json!({
-        "session_id": "s1",
-        "cwd": cwd,
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_use_id": "tu-2",
-        "tool_input": { "command": "$DYNAMIC_CMD arg" }
-    })
-    .to_string();
-    let out_op = repo.hook("PreToolUse", &[], &opaque_call);
+    let out_op = repo.pre_bash("$DYNAMIC_CMD arg", "tu-2");
     assert_eq!(out_op.code, 0);
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out_op)).unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&out_op.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -448,26 +403,17 @@ bad: src/config.ts
         .contains("opaque-command"));
 
     let app_op = repo.run(&["approve"]);
-    assert_eq!(app_op.code, 0, "{}\n{}", stdout(&app_op), stderr(&app_op));
-    let out_op_ok = repo.hook("PreToolUse", &[], &opaque_call);
-    let op_ok_out = stdout(&out_op_ok);
+    assert_eq!(app_op.code, 0, "{}\n{}", app_op.stdout, app_op.stderr);
+    let out_op_ok = repo.pre_bash("$DYNAMIC_CMD arg", "tu-2");
+    let op_ok_out = &out_op_ok.stdout;
     assert!(
         op_ok_out.contains("allowed once via approval") && !op_ok_out.contains("\"deny\""),
         "expected opaque allow after approve: {op_ok_out}"
     );
 
     // Gap 5: `when: read` blocks `Read` of `.env`, and `ratchet approve` allows it once.
-    let read_call = serde_json::json!({
-        "session_id": "s1",
-        "cwd": cwd,
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Read",
-        "tool_use_id": "tu-3",
-        "tool_input": { "file_path": format!("{cwd}/.env") }
-    })
-    .to_string();
-    let out_read = repo.hook("PreToolUse", &[], &read_call);
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out_read)).unwrap();
+    let out_read = repo.pre_read(&repo.path().join(".env"), "tu-3");
+    let resp: serde_json::Value = serde_json::from_str(&out_read.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -475,25 +421,16 @@ bad: src/config.ts
         .contains("no-secret-reads"));
 
     assert_eq!(repo.run(&["approve"]).code, 0);
-    let out_read_ok = repo.hook("PreToolUse", &[], &read_call);
-    let read_ok_out = stdout(&out_read_ok);
+    let out_read_ok = repo.pre_read(&repo.path().join(".env"), "tu-3");
+    let read_ok_out = &out_read_ok.stdout;
     assert!(
         read_ok_out.contains("allowed once via approval") && !read_ok_out.contains("\"deny\""),
         "expected read allow after approve: {read_ok_out}"
     );
 
     // Gap 5: `when: tool` blocks destructive MCP tool call, allows benign args, and respects `ratchet approve`.
-    let tool_bad = serde_json::json!({
-        "session_id": "s1",
-        "cwd": cwd,
-        "hook_event_name": "PreToolUse",
-        "tool_name": "mcp__prod__sql",
-        "tool_use_id": "tu-4",
-        "tool_input": { "sql": "DROP TABLE users" }
-    })
-    .to_string();
-    let out_tool = repo.hook("PreToolUse", &["--pattern", "@tool"], &tool_bad);
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out_tool)).unwrap();
+    let out_tool = repo.pre_tool("mcp__prod__sql", serde_json::json!({ "sql": "DROP TABLE users" }), "tu-4");
+    let resp: serde_json::Value = serde_json::from_str(&out_tool.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -501,8 +438,8 @@ bad: src/config.ts
         .contains("no-prod-mcp"));
 
     assert_eq!(repo.run(&["approve"]).code, 0);
-    let out_tool_ok = repo.hook("PreToolUse", &["--pattern", "@tool"], &tool_bad);
-    let tool_ok_out = stdout(&out_tool_ok);
+    let out_tool_ok = repo.pre_tool("mcp__prod__sql", serde_json::json!({ "sql": "DROP TABLE users" }), "tu-4");
+    let tool_ok_out = &out_tool_ok.stdout;
     assert!(
         tool_ok_out.contains("allowed once via approval") && !tool_ok_out.contains("\"deny\""),
         "expected tool allow after approve: {tool_ok_out}"
@@ -519,10 +456,9 @@ bad: src/config.ts
             "file_path": format!("{cwd}/src/config.ts"),
             "content": "export const key = 'AKIAIOSFODNN7EXAMPLE';\n"
         }
-    })
-    .to_string();
+    });
     let out_wc = repo.hook("PreToolUse", &[], &write_bad);
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out_wc)).unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&out_wc.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -539,35 +475,34 @@ bad: src/config.ts
             "file_path": format!("{cwd}/src/config.ts"),
             "content": "export const ok = true;\n"
         }
-    })
-    .to_string();
+    });
     let out_wc_ok = repo.hook("PreToolUse", &[], &write_clean);
-    assert!(stdout(&out_wc_ok).trim().is_empty(), "expected clean write allow: {}", stdout(&out_wc_ok));
+    assert!(out_wc_ok.stdout.trim().is_empty(), "expected clean write allow: {}", out_wc_ok.stdout);
 }
 
 #[test]
 fn fail_closed_denies_corrupt_payload_while_default_stays_fail_open() {
     // 1. Default repo (fail_closed omitted -> false): corrupt PreToolUse payload fails OPEN.
-    let open_repo = Repo::new("fail-open");
+    let open_repo = new_repo("fail-open");
     open_repo.write(
         "CLAUDE.md",
         "## pnpm-only\nNever use npm.\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\nok: pnpm i\nbad: npm i\n```\n",
     );
-    open_repo.commit_all("init");
-    let out_open = open_repo.hook("PreToolUse", &[], "{not valid json");
+    open_repo.commit("init");
+    let out_open = open_repo.hook_raw("PreToolUse", &[], "{not valid json", &[]);
     assert_eq!(out_open.code, 0);
-    assert!(stdout(&out_open).trim().is_empty(), "default must fail open: {}", stdout(&out_open));
+    assert!(out_open.stdout.trim().is_empty(), "default must fail open: {}", out_open.stdout);
 
     // 2. Opt-in `fail_closed: true`: corrupt PreToolUse payload fails CLOSED (denies).
-    let closed_repo = Repo::new("fail-closed");
+    let closed_repo = new_repo("fail-closed");
     closed_repo.write(
         "CLAUDE.md",
         "## pnpm-only\nNever use npm.\n```rule\nwhen: run\nlevel: enforce\nfail_closed: true\ndeny: npm *\nok: pnpm i\nbad: npm i\n```\n",
     );
-    closed_repo.commit_all("init");
-    let out_closed = closed_repo.hook("PreToolUse", &[], "{not valid json");
+    closed_repo.commit("init");
+    let out_closed = closed_repo.hook_raw("PreToolUse", &[], "{not valid json", &[]);
     assert_eq!(out_closed.code, 0);
-    let resp: serde_json::Value = serde_json::from_str(stdout(&out_closed)).unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&out_closed.stdout).unwrap();
     assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(resp["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -578,7 +513,7 @@ fn fail_closed_denies_corrupt_payload_while_default_stays_fail_open() {
 
 #[test]
 fn stop_hook_runs_artifact_command_checks_end_to_end() {
-    let repo = Repo::new("stop-cmd");
+    let repo = new_repo("stop-cmd");
     repo.write(
         "CLAUDE.md",
         "\
@@ -598,7 +533,7 @@ say: Stop linter failed.
 ",
     );
     repo.write("src/a.ts", "export const x = 1;\n");
-    repo.commit_all("base");
+    repo.commit("base");
 
     // Mutate in-scope file so Stop runs the command check.
     repo.write("src/a.ts", "export const x = 'BAD_CODE';\n");
@@ -607,17 +542,16 @@ say: Stop linter failed.
         "cwd": repo.path().display().to_string(),
         "hook_event_name": "Stop",
         "stop_hook_active": false
-    })
-    .to_string();
+    });
 
     let out_block = repo.hook("Stop", &[], &stop_payload);
-    assert_eq!(out_block.code, 2, "stdout: {}\nstderr: {}", stdout(&out_block), stderr(&out_block));
-    let err = stderr(&out_block);
+    assert_eq!(out_block.code, 2, "stdout: {}\nstderr: {}", out_block.stdout, out_block.stderr);
+    let err = &out_block.stderr;
     assert!(err.contains("stop-lint") && err.contains("BAD_CODE detected"), "{err}");
 
     // Fix the file -> Stop exits 0 cleanly.
     repo.write("src/a.ts", "export const x = 2;\n");
     let out_ok = repo.hook("Stop", &[], &stop_payload);
-    assert_eq!(out_ok.code, 0, "stdout: {}\nstderr: {}", stdout(&out_ok), stderr(&out_ok));
+    assert_eq!(out_ok.code, 0, "stdout: {}\nstderr: {}", out_ok.stdout, out_ok.stderr);
 }
 
