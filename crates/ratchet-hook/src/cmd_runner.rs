@@ -234,8 +234,9 @@ pub(crate) fn evaluate_artifact_commands(
         }
         let mut vars: BTreeMap<&str, String> = BTreeMap::new();
         vars.insert("command", check.command.clone());
-        match outcome {
-            CmdCheckOutcome::Passed => {}
+        // How a command without a result ended, for the log and for the agent.
+        let (logged, told) = match outcome {
+            CmdCheckOutcome::Passed => continue,
             CmdCheckOutcome::Failed { code, snippet } => {
                 if let Some(c) = code {
                     vars.insert("exit_code", c.to_string());
@@ -275,53 +276,31 @@ pub(crate) fn evaluate_artifact_commands(
                     heuristic: false,
                     hidden_write: false,
                 });
+                continue;
             }
-            CmdCheckOutcome::TimedOut(secs) => {
-                let detail = format!("command check `{}` timed out after {secs}s", check.command);
-                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
-                    let base = render::render_template(&rule.message, &vars);
-                    findings.push(Finding {
-                        rule_id: rule.id.clone(),
-                        kind: Kind::Artifact,
-                        level: rule.level.max(Level::Enforce),
-                        message: format!("{base} (fail-closed: timed out after {secs}s)"),
-                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
-                        source: rule.from.source.clone(),
-                        source_line: rule.from.line,
-                        quote: rule.from.quote.clone(),
-                        path: None,
-                        line: None,
-                        observed: Some(check.command.clone()),
-                        heuristic: false,
-                        hidden_write: false,
-                    });
-                } else {
-                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
-                }
-            }
-            CmdCheckOutcome::SpawnError(err) => {
-                let detail = format!("command check `{}` failed to start: {err}", check.command);
-                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
-                    let base = render::render_template(&rule.message, &vars);
-                    findings.push(Finding {
-                        rule_id: rule.id.clone(),
-                        kind: Kind::Artifact,
-                        level: rule.level.max(Level::Enforce),
-                        message: format!("{base} (fail-closed: failed to run command: {err})"),
-                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
-                        source: rule.from.source.clone(),
-                        source_line: rule.from.line,
-                        quote: rule.from.quote.clone(),
-                        path: None,
-                        line: None,
-                        observed: Some(check.command.clone()),
-                        heuristic: false,
-                        hidden_write: false,
-                    });
-                } else {
-                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
-                }
-            }
+            CmdCheckOutcome::TimedOut(secs) => (format!("timed out after {secs}s"), format!("timed out after {secs}s")),
+            CmdCheckOutcome::SpawnError(err) => (format!("failed to start: {err}"), format!("failed to run command: {err}")),
+        };
+        if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
+            let base = render::render_template(&rule.message, &vars);
+            findings.push(Finding {
+                rule_id: rule.id.clone(),
+                kind: Kind::Artifact,
+                level: rule.level.max(Level::Enforce),
+                message: format!("{base} (fail-closed: {told})"),
+                fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
+                source: rule.from.source.clone(),
+                source_line: rule.from.line,
+                quote: rule.from.quote.clone(),
+                path: None,
+                line: None,
+                observed: Some(check.command.clone()),
+                heuristic: false,
+                hidden_write: false,
+            });
+        } else {
+            let detail = format!("command check `{}` {logged}", check.command);
+            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
         }
     }
     (findings, not_repeated)
