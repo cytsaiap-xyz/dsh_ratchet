@@ -165,11 +165,7 @@ pub(crate) fn git_hook_cmd(action: GitHookAction) -> Result<i32> {
     }
 }
 
-pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: bool) -> Result<i32> {
-    if print {
-        out!("{CI_WORKFLOW_YAML}");
-        return Ok(0);
-    }
+pub(crate) fn ci_init_in(root: &Path, force: bool, skip_existing: bool) -> Result<i32> {
     let path = root.join(CI_WORKFLOW_FILE);
     if path.exists() && !force {
         if skip_existing {
@@ -196,7 +192,7 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
         }
         CiAction::Init { print: false, force } => {
             let root = find_root()?;
-            ci_init_in(&root, false, force, false)
+            ci_init_in(&root, force, false)
         }
     }
 }

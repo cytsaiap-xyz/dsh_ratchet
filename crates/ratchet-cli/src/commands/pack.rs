@@ -107,7 +107,7 @@ pub(crate) fn add_pack(
     };
     let root = find_root()?;
     let det = resolve_targets(&root, harness)?;
-    let tc = detect_toolchain_fast(&root, false);
+    let tc = detect_toolchain_fast(&root, &[]);
     let Some(mut pack_rules) = catalogue::build_starter_pack(pack_name, &tc) else {
         let names: Vec<&str> = catalogue::list_starter_packs().into_iter().map(|p| p.id).collect();
         bail!("unknown pack `{pack_name}`. Available packs: {}", names.join(", "));

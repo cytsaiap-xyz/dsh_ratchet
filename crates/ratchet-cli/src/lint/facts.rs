@@ -520,7 +520,7 @@ impl RepoFacts for DiskFacts {
     }
 
     fn migration_dirs(&self, root: &Path) -> Vec<String> {
-        detect::find_migration_dirs_for(root)
+        detect::find_migration_dirs(root)
     }
 
     fn is_ignored(&self, root: &Path, rel: &str) -> bool {
