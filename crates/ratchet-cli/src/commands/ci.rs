@@ -27,9 +27,9 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// stalls is given up: that download and the ones the installer makes have
 /// limits of their own, and `timeout-minutes` is for the rest of the step
 /// (`gh`). `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests, and it never fetches. The checkout brings the merge commit of the pull request
-/// and its parents (`fetch-depth: 2`), and `ratchet ci fetch` what the check
-/// needs besides: see `ci_fetch`. The checkout keeps the job's token out of
+/// runs for pull requests, and it never fetches. The checkout brings the
+/// merge commit of the pull request and its parents (`fetch-depth: 2`), and
+/// `ratchet ci fetch` what the check needs besides: see `ci_fetch`. The checkout keeps the job's token out of
 /// the workspace's git config (`persist-credentials: false`), so the step
 /// that fetches hands it to git for that step alone, by the environment: no
 /// rule and no file of the pull request runs in it. Beside it only the

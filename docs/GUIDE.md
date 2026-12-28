@@ -275,7 +275,7 @@ before: git commit, gh pr create
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.8.2
+      rev: v0.8.3
       hooks:
         - id: ratchet-check
           args: [--staged]
