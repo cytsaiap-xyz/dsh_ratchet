@@ -1,6 +1,5 @@
-//! The Stop decision: block limits and the question heuristic. Shared,
-//! implemented in the skeleton, FROZEN. Pure; uses the renderers in
-//! `render.rs`.
+//! The Stop decision: block limits and the question heuristic. Pure; uses
+//! the renderers in `render.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -217,67 +216,62 @@ mod tests {
         }
     }
 
+    static NO_KEYS: BTreeSet<String> = BTreeSet::new();
+    static NO_DIGESTS: BTreeMap<String, String> = BTreeMap::new();
+    static NO_LIMITS: BTreeMap<String, u8> = BTreeMap::new();
+    static NO_CHAIN: BTreeMap<String, usize> = BTreeMap::new();
+
+    /// The first Stop of a turn, with nothing warned and no `max_blocks`.
+    fn context<'a>(
+        digest: &'a str,
+        rule_digests: &'a BTreeMap<String, String>,
+        blocked_keys: &'a BTreeSet<String>,
+    ) -> StopContext<'a> {
+        StopContext {
+            stop_hook_active: false,
+            digest,
+            rule_digests,
+            blocked_keys,
+            warned: &NO_KEYS,
+            last_assistant_message: None,
+            max_blocks: &NO_LIMITS,
+            chain_blocks: &NO_CHAIN,
+        }
+    }
+
     /// A finding blocks once per digest of its own rule's scope: a change
     /// elsewhere in the worktree (another whole-tree digest) does not make
     /// it block again; a new rule or a new in-scope digest does.
     #[test]
     fn block_keys_follow_the_rule_scope() {
-        let none = BTreeSet::new();
         let findings = [enforce("tests-fresh", Kind::Freshness)];
         let mut digests = BTreeMap::new();
         digests.insert("tests-fresh".to_owned(), "scope1".to_owned());
-        let ctx = |digest: &'static str, blocked: &'static BTreeSet<String>, digests: &'static BTreeMap<String, String>| StopContext {
-            stop_hook_active: false,
-            digest,
-            rule_digests: digests,
-            blocked_keys: blocked,
-            warned: Box::leak(Box::new(BTreeSet::new())),
-            last_assistant_message: None,
-            max_blocks: Box::leak(Box::new(BTreeMap::new())),
-            chain_blocks: Box::leak(Box::new(BTreeMap::new())),
-        };
-        let digests: &'static BTreeMap<String, String> = Box::leak(Box::new(digests));
-        let none: &'static BTreeSet<String> = Box::leak(Box::new(none));
-        let first = decide_stop(&findings, &ctx("tree1", none, digests));
+        let first = decide_stop(&findings, &context("tree1", &digests, &NO_KEYS));
         assert!(matches!(first.outcome, StopOutcome::Block { .. }));
         assert_eq!(first.block_keys, ["tests-fresh@scope1"]);
 
         // README.md changed: the whole-tree digest moved, the scope did not.
-        let blocked: &'static BTreeSet<String> = Box::leak(Box::new(first.block_keys.iter().cloned().collect()));
-        let again = decide_stop(&findings, &ctx("tree2", blocked, digests));
+        let blocked: BTreeSet<String> = first.block_keys.iter().cloned().collect();
+        let again = decide_stop(&findings, &context("tree2", &digests, &blocked));
         assert_eq!(again.outcome, StopOutcome::Allow);
         assert!(again.user_lines[0].contains("still open"), "{:?}", again.user_lines);
 
         // Another rule fires too: that is new, so it blocks.
         let two = [enforce("tests-fresh", Kind::Freshness), enforce("no-mock", Kind::Artifact)];
-        let d = decide_stop(&two, &ctx("tree2", blocked, digests));
+        let d = decide_stop(&two, &context("tree2", &digests, &blocked));
         assert!(matches!(d.outcome, StopOutcome::Block { .. }));
 
         // An in-scope edit gives the rule a new digest.
         let mut moved = BTreeMap::new();
         moved.insert("tests-fresh".to_owned(), "scope2".to_owned());
-        let moved: &'static BTreeMap<String, String> = Box::leak(Box::new(moved));
-        let d = decide_stop(&findings, &ctx("tree3", blocked, moved));
+        let d = decide_stop(&findings, &context("tree3", &moved, &blocked));
         assert!(matches!(d.outcome, StopOutcome::Block { .. }));
     }
 
     #[test]
     fn empty_findings_allow() {
-        let empty = BTreeSet::new();
-        let no_digests = BTreeMap::new();
-        let no_limits = BTreeMap::new();
-        let no_chain: BTreeMap<String, usize> = BTreeMap::new();
-        let ctx = StopContext {
-            stop_hook_active: false,
-            digest: "d",
-            rule_digests: &no_digests,
-            blocked_keys: &empty,
-            warned: &empty,
-            last_assistant_message: None,
-            max_blocks: &no_limits,
-            chain_blocks: &no_chain,
-        };
-        let d = decide_stop(&[], &ctx);
+        let d = decide_stop(&[], &context("d", &NO_DIGESTS, &NO_KEYS));
         assert_eq!(d.outcome, StopOutcome::Allow);
         assert!(d.user_lines.is_empty() && d.block_key.is_none());
     }
@@ -288,39 +282,18 @@ mod tests {
         let mut digests = BTreeMap::new();
         digests.insert("tests-fresh".to_owned(), "scope1".to_owned());
         let mut blocked = BTreeSet::new();
-        let warned = BTreeSet::new();
         let mut counts = BTreeMap::new();
         let retry: BTreeSet<String> = ["tests-fresh@scope1".to_owned()].into();
-        let no_limits = BTreeMap::new();
-        let no_chain: BTreeMap<String, usize> = BTreeMap::new();
 
         // 1st stop: normal block (stop_hook_active = false).
-        let ctx1 = StopContext {
-            stop_hook_active: false,
-            digest: "tree1",
-            rule_digests: &digests,
-            blocked_keys: &blocked,
-            warned: &warned,
-            last_assistant_message: None,
-            max_blocks: &no_limits,
-            chain_blocks: &no_chain,
-        };
+        let ctx1 = context("tree1", &digests, &blocked);
         let d1 = decide_stop_with_retries(&findings, &ctx1, &counts, &BTreeSet::new());
         assert!(matches!(d1.outcome, StopOutcome::Block { .. }));
         blocked.extend(d1.block_keys);
         *counts.entry("tests-fresh@scope1".to_owned()).or_insert(0) += 1;
 
         // Loop protection: stop_hook_active = true without new failing evidence allows.
-        let ctx_active = StopContext {
-            stop_hook_active: true,
-            digest: "tree1",
-            rule_digests: &digests,
-            blocked_keys: &blocked,
-            warned: &warned,
-            last_assistant_message: None,
-            max_blocks: &no_limits,
-            chain_blocks: &no_chain,
-        };
+        let ctx_active = StopContext { stop_hook_active: true, ..context("tree1", &digests, &blocked) };
         let no_retry = decide_stop_with_retries(&findings, &ctx_active, &counts, &BTreeSet::new());
         assert_eq!(no_retry.outcome, StopOutcome::Allow);
         assert!(!no_retry.user_lines[0].contains("CI will check"), "{:?}", no_retry.user_lines);
@@ -348,45 +321,24 @@ mod tests {
         let findings = [enforce("tests-fresh", Kind::Freshness)];
         let digests: BTreeMap<String, String> = [("tests-fresh".to_owned(), "scope1".to_owned())].into();
         let limits: BTreeMap<String, u8> = [("tests-fresh".to_owned(), 3)].into();
-        let no_chain: BTreeMap<String, usize> = BTreeMap::new();
-        let warned = BTreeSet::new();
         let mut blocked = BTreeSet::new();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for stop in 0..3 {
-            let ctx = StopContext {
-                stop_hook_active: stop > 0,
-                digest: "tree1",
-                rule_digests: &digests,
-                blocked_keys: &blocked,
-                warned: &warned,
-                last_assistant_message: None,
-                max_blocks: &limits,
-                chain_blocks: &no_chain,
-            };
+            let ctx = StopContext { stop_hook_active: stop > 0, max_blocks: &limits, ..context("tree1", &digests, &blocked) };
             let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
             assert!(matches!(d.outcome, StopOutcome::Block { .. }), "stop #{} should block", stop + 1);
             assert_eq!(d.block_keys, ["tests-fresh@scope1"]);
             *counts.entry("tests-fresh@scope1".to_owned()).or_insert(0) += 1;
             blocked.extend(d.block_keys);
         }
-        let ctx = StopContext {
-            stop_hook_active: true,
-            digest: "tree1",
-            rule_digests: &digests,
-            blocked_keys: &blocked,
-            warned: &warned,
-            last_assistant_message: None,
-            max_blocks: &limits,
-            chain_blocks: &no_chain,
-        };
+        let ctx = StopContext { stop_hook_active: true, max_blocks: &limits, ..context("tree1", &digests, &blocked) };
         let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
         assert_eq!(d.outcome, StopOutcome::Allow);
         assert_eq!(d.user_lines, ["ratchet: 1 issue still open (tests-fresh). Not blocking again."]);
 
-        let none = BTreeSet::new();
         let asked = StopContext {
             stop_hook_active: false,
-            blocked_keys: &none,
+            blocked_keys: &NO_KEYS,
             last_assistant_message: Some("Should I run the tests?"),
             ..ctx
         };
@@ -408,22 +360,11 @@ mod tests {
         let digests: BTreeMap<String, String> =
             ["plain", "twice", "five"].iter().map(|id| ((*id).to_owned(), "s".to_owned())).collect();
         let limits: BTreeMap<String, u8> = [("twice".to_owned(), 2), ("five".to_owned(), 5)].into();
-        let no_chain: BTreeMap<String, usize> = BTreeMap::new();
-        let warned = BTreeSet::new();
         let mut blocked = BTreeSet::new();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut named = Vec::new();
         for stop in 0..6 {
-            let ctx = StopContext {
-                stop_hook_active: stop > 0,
-                digest: "tree",
-                rule_digests: &digests,
-                blocked_keys: &blocked,
-                warned: &warned,
-                last_assistant_message: None,
-                max_blocks: &limits,
-                chain_blocks: &no_chain,
-            };
+            let ctx = StopContext { stop_hook_active: stop > 0, max_blocks: &limits, ..context("tree", &digests, &blocked) };
             let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
             if let StopOutcome::Block { message } = &d.outcome {
                 assert_eq!(d.block_keys.len(), ["plain", "twice", "five"].iter().filter(|id| message.contains(&format!("[{id}]"))).count());
@@ -448,7 +389,6 @@ mod tests {
     fn a_rule_with_max_blocks_blocks_at_most_that_many_times_in_one_chain() {
         let findings = [enforce("tests-fresh", Kind::Freshness), enforce("plain", Kind::Freshness)];
         let limits: BTreeMap<String, u8> = [("tests-fresh".to_owned(), 3)].into();
-        let warned = BTreeSet::new();
         let mut blocked = BTreeSet::new();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut chain: BTreeMap<String, usize> = BTreeMap::new();
@@ -457,16 +397,11 @@ mod tests {
             // An edit in scope before every Stop: every digest is new.
             let digests: BTreeMap<String, String> =
                 ["tests-fresh", "plain"].iter().map(|id| ((*id).to_owned(), format!("scope{stop}"))).collect();
-            let none = BTreeMap::new();
             let ctx = StopContext {
                 stop_hook_active: stop > 0,
-                digest: "tree",
-                rule_digests: &digests,
-                blocked_keys: &blocked,
-                warned: &warned,
-                last_assistant_message: None,
                 max_blocks: &limits,
-                chain_blocks: if stop > 0 { &chain } else { &none },
+                chain_blocks: if stop > 0 { &chain } else { &NO_CHAIN },
+                ..context("tree", &digests, &blocked)
             };
             let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
             if d.outcome == StopOutcome::Allow {

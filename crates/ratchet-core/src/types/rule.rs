@@ -222,7 +222,7 @@ pub struct LineCheck {
     pub pattern: String,
 }
 
-/// `existed_at:` of a diff check. Only `base` exists in this slice.
+/// `existed_at:` of a diff check. Only `base` exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExistedAt {
