@@ -711,6 +711,8 @@ fn many_changed_files_skip_only_the_artifact_rules() {
         write(&dir, &rel, "x\n");
         backdate(&dir.join(rel));
     }
+    // A file that changed as the session started is taken for the session's.
+    std::thread::sleep(Duration::from_millis(60));
     start(&dir, "p1");
     write(&dir, "src/a.ts", "export const a = 2;\n");
     write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
@@ -5917,8 +5919,8 @@ fn a_command_check_runs_for_a_file_moved_out_of_its_scope() {
 
 /// A change with more lines than git is read for (64 MiB) leaves the finish
 /// rules on: they ask for the tests, take the run, and ask again after an
-/// edit. Lines a rule reads are told of the files it covers; where those are
-/// too many as well, one line says so.
+/// edit. Lines are read of the files whose own are not too many, and one line
+/// says so where a rule reads those of the others.
 #[test]
 fn a_very_large_change_leaves_the_finish_rules_on() {
     let line_rule = |paths: &str| {
@@ -5939,7 +5941,7 @@ fn a_very_large_change_leaves_the_finish_rules_on() {
         write(&dir, "src/a.ts", "vi.mock('x');\n");
         let first = stop();
         assert!(first.code == Some(2) && first.stderr.contains("[tests]"), "{:?} {}", first.code, first.stderr);
-        assert_eq!(first.stderr.contains("[artifact]"), reads_lines, "{}", first.stderr);
+        assert!(first.stderr.contains("[artifact]"), "{}", first.stderr);
         write(&dir, "src/a.ts", "export const a = 3;\n");
         let run = json!({ "tool_name": "Bash", "tool_input": { "command": "pnpm test" }, "tool_response": { "stdout": "ok", "stderr": "", "interrupted": false } });
         assert_silent(&hook("PostToolUse", run), "the run");
@@ -5953,6 +5955,64 @@ fn a_very_large_change_leaves_the_finish_rules_on() {
         let edited = stop();
         assert!(edited.code == Some(2) && edited.stderr.contains("[tests]"), "{:?} {}", edited.code, edited.stderr);
     }
+}
+
+/// A test run counts after the files it saw are staged and committed: those
+/// moved into or within the folders of the rule, and those beside a change
+/// that is very large to git from then on, or no more.
+#[test]
+fn a_test_run_counts_whatever_git_calls_the_change_afterwards() {
+    const LARGE: usize = 2_500_000;
+    let state = scratch("still-counts-state");
+    let commit = |dir: &Path| {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "work"]);
+    };
+    // `change` before the test run, `then` after it.
+    let check = |name: &str, change: &dyn Fn(&Path), then: &dyn Fn(&Path)| {
+        let dir = custom_repo(name, &finish_rules(r#"["src/**"]"#, ""));
+        write(&dir, "lib/c.ts", &"export {};\n".repeat(50));
+        write(&dir, "gen/dump.txt", "x\n");
+        commit(&dir);
+        std::thread::sleep(Duration::from_millis(60));
+        let hook = |event: &str, extra: Value| run_entry(&[event], &with(common(&dir, name, event), extra), &[], &state);
+        let stop = || hook("Stop", json!({ "stop_hook_active": false, "last_assistant_message": "Done." }));
+        assert_silent(&hook("SessionStart", json!({ "source": "startup" })), name);
+        change(&dir);
+        let first = stop();
+        assert!(first.code == Some(2) && first.stderr.contains("[tests]"), "{name}: {:?} {}", first.code, first.stderr);
+        let run = json!({ "tool_name": "Bash", "tool_input": { "command": "pnpm test" }, "tool_response": { "stdout": "ok", "stderr": "", "interrupted": false } });
+        assert_silent(&hook("PostToolUse", run), name);
+        assert_silent(&stop(), name);
+        then(&dir);
+        assert_silent(&stop(), &format!("{name}, afterwards"));
+    };
+    let dump = |dir: &Path, name: &str| write(dir, name, &"a line of the generated file\n".repeat(LARGE));
+    let edit = |dir: &Path| write(dir, "src/a.ts", "export const a = 2;\n");
+    let rename = |dir: &Path, from: &str, to: &str| std::fs::rename(dir.join(from), dir.join(to)).unwrap();
+
+    check("moved-within", &|dir| rename(dir, "src/a.ts", "src/b.ts"), &commit);
+    let into = |dir: &Path| {
+        rename(dir, "lib/c.ts", "src/c.ts");
+        // Elsewhere than on Unix a move does not show.
+        edit(dir);
+    };
+    check("moved-into", &into, &commit);
+    let grows = |dir: &Path| {
+        edit(dir);
+        dump(dir, "gen/new.txt");
+    };
+    check("grows", &grows, &commit);
+    let shrinks = |dir: &Path| {
+        edit(dir);
+        dump(dir, "gen/dump.txt");
+    };
+    check("shrinks", &shrinks, &|dir| git(dir, &["checkout", "-q", "gen/dump.txt"]));
+    let new_file = |dir: &Path| {
+        dump(dir, "gen/dump.txt");
+        write(dir, "src/new.ts", "export const n = 1;\n");
+    };
+    check("new-file", &new_file, &commit);
 }
 
 /// A `git` that takes more than a second is waited for, by the hook that

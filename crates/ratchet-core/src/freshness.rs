@@ -728,11 +728,12 @@ fn digest_of(files: &[Covered<'_>]) -> String {
     for c in sorted {
         hasher.update(c.path.as_bytes());
         hasher.update([0]);
-        // An untracked file and the same file once added hash alike, so
-        // staging or committing after a passing test run keeps the evidence.
+        // An untracked file and the same file once added hash alike, also when
+        // git then tells it as moved, so staging or committing after a passing
+        // test run keeps the evidence.
         let status = match c.file.status {
             _ if c.gone => FileStatus::Deleted,
-            FileStatus::Untracked => FileStatus::Added,
+            FileStatus::Untracked | FileStatus::Renamed => FileStatus::Added,
             other => other,
         };
         hasher.update(status.as_str().as_bytes());

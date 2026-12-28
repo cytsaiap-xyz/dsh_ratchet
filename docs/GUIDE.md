@@ -214,7 +214,7 @@ A test run counts when it has finished. One started in the background, or moved 
 
 A file that is moved counts as a change in the folder it left as well as in the one it is in now (since 0.8.3), for `after:` globs and for the `in:` globs of a `command:` rule.
 
-The hook that records a test run and the check at the finish wait up to 4 seconds for `git` to tell what changed (since 0.8.3), which it needs in a very large repository or after a very large change. A change whose patch is over 64 MiB is told file by file: finish rules are decided as usual, and lines are read for the rules whose files are not too many as well. Where they are, one line says that they were skipped, and CI checks them.
+The hook that records a test run and the check at the finish wait up to 4 seconds for `git` to tell what changed (since 0.8.3), which it needs in a very large repository or after a very large change. A change whose patch is over 64 MiB is told in parts: finish rules are decided as usual, and so are rules about lines, except for a file whose own patch is that large. Then one line says that its lines were skipped, and CI checks them.
 
 A `command:` rule gets 10 seconds at the finish, or its `timeout:` up to 60. All of them together get up to 120 seconds, one after the other, and the harness is told to wait that long (since 0.8.3; `ratchet check` allows each one 300 seconds). One that runs out of time is logged and does not block, unless a rule of the plan is `fail_closed`.
 

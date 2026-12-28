@@ -8,6 +8,7 @@ Finish rules hold in more of the cases where they used to be skipped.
 
 ### Upgrading
 - Hooks are brought up to date by themselves at the first call after the upgrade. Start a new session for the longer time limits to apply. A team's committed `--shared` hooks are rewritten by `ratchet sync --shared`.
+- A session that is open during the upgrade may be asked for one more test run, if it moved or deleted files.
 - **A `command:` rule with a `timeout:` over 10 seconds now gets it at the finish**, up to 60 seconds. It used to be cut to 10 there. If yours is meant for CI only and is slow, expect the agent to wait for it.
 
 ### Fixed

@@ -514,28 +514,59 @@ fn pre_session_ms(started_ms: u64, mtime_ms: u64, whole_seconds: bool) -> bool {
     mtime_ms.saturating_add(slack) < started_ms
 }
 
-/// Whether a moved file got its path after the session started. A move keeps
-/// the time a file was written, so on Unix the time of its inode is asked:
-/// its own, or that of a folder above it which was moved as a whole. A folder
-/// that got a new file since has both of its times from that, and says
-/// nothing. Elsewhere there is no such time, and the answer is false.
+/// Whether a file was moved after the session started, for all its inode says:
+/// a move keeps the time a file was written, and sets this one. Elsewhere than
+/// on Unix there is no such time.
 #[cfg(unix)]
-fn moved_since(started: Option<u64>, root: &Path, path: &str) -> bool {
+fn is_moved_since(started: Option<u64>, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Some(started) = started else { return false };
-    let is_later = |meta: &std::fs::Metadata| {
-        let ms = u64::try_from(meta.ctime()).unwrap_or(0) * 1000 + u64::try_from(meta.ctime_nsec()).unwrap_or(0) / 1_000_000;
-        !pre_session_ms(started, ms, meta.ctime_nsec() == 0)
-    };
-    let of = |path: &str| std::fs::symlink_metadata(root.join(path)).ok();
-    let is_moved_folder = |meta: &std::fs::Metadata| (meta.ctime(), meta.ctime_nsec()) > (meta.mtime(), meta.mtime_nsec()) && is_later(meta);
-    of(path).is_some_and(|meta| is_later(&meta))
-        || path.match_indices('/').any(|(i, _)| of(&path[..i]).is_some_and(|meta| is_moved_folder(&meta)))
+    let ms = u64::try_from(meta.ctime()).unwrap_or(0) * 1000 + u64::try_from(meta.ctime_nsec()).unwrap_or(0) / 1_000_000;
+    started.is_some_and(|started| !pre_session_ms(started, ms, meta.ctime_nsec() == 0))
 }
 
 #[cfg(not(unix))]
-fn moved_since(_: Option<u64>, _: &Path, _: &str) -> bool {
+fn is_moved_since(_: Option<u64>, _: &std::fs::Metadata) -> bool {
     false
+}
+
+/// Tells the files that got their path after the session started: moved
+/// themselves, or with a folder above them. A folder that got a new file since
+/// has both of its times from that, and says nothing.
+struct Moves<'a> {
+    root: &'a Path,
+    started: Option<u64>,
+    /// Whether a folder, or one above it, was moved.
+    folders: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl<'a> Moves<'a> {
+    fn since(started: Option<u64>, root: &'a Path) -> Self {
+        Moves { root, started, folders: Default::default() }
+    }
+
+    fn has(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|meta| is_moved_since(self.started, &meta))
+            || self.has_folder_of(path)
+    }
+
+    #[cfg(unix)]
+    fn has_folder_of(&self, path: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Some((folder, _)) = path.rsplit_once('/') else { return false };
+        if let Some(known) = self.folders.borrow().get(folder) {
+            return *known;
+        }
+        let is_moved = std::fs::symlink_metadata(self.root.join(folder)).is_ok_and(|meta| {
+            (meta.ctime(), meta.ctime_nsec()) > (meta.mtime(), meta.mtime_nsec()) && is_moved_since(self.started, &meta)
+        }) || self.has_folder_of(folder);
+        self.folders.borrow_mut().insert(folder.to_owned(), is_moved);
+        is_moved
+    }
+
+    #[cfg(not(unix))]
+    fn has_folder_of(&self, _: &str) -> bool {
+        false
+    }
 }
 
 fn sha_hex(parts: &[&[u8]]) -> String {
@@ -601,7 +632,7 @@ fn untracked_change(
     if meta.is_dir() {
         return None;
     }
-    let pre_session = is_pre_session(started, &meta);
+    let pre_session = is_pre_session(started, &meta) && !is_moved_since(started, &meta);
     let mut change = FileChange {
         path: rel.to_owned(),
         status: FileStatus::Untracked,
@@ -1872,7 +1903,7 @@ pub fn session_changes_by(
             None => patch_of(&[], true).map(|files| (files, 0, false)),
         };
         let told = match told {
-            Err(e) if by_ids && is_too_large(&e) => without_patch(root, base_rev, &diff, &patch_of, want_content, want_lines).ok_or(e)?,
+            Err(e) if by_ids && is_too_large(&e) => without_patch(root, base_rev, &diff, &patch_of, want_content, want_lines)?,
             told => told?,
         };
         Ok::<_, anyhow::Error>((told, used.into_inner()))
@@ -1895,14 +1926,14 @@ pub fn session_changes_by(
         told = tell(None)?.0;
     }
     let (mut files, untold_moves, lines_left_out) = told;
+    let moves = Moves::since(session_started_at, root);
     for f in &mut files {
         if f.status == FileStatus::Deleted {
             continue;
         }
         let abs = root.join(&f.path);
         let Ok(meta) = std::fs::symlink_metadata(&abs) else { continue };
-        f.pre_session = is_pre_session(session_started_at, &meta)
-            && !(f.status == FileStatus::Renamed && moved_since(session_started_at, root, &f.path));
+        f.pre_session = is_pre_session(session_started_at, &meta) && !(f.status == FileStatus::Renamed && moves.has(&f.path));
         if f.binary {
             // The diff says only "Binary files differ": identify the content.
             f.change_hash = opaque_hash(&abs, &meta, true);
@@ -1910,23 +1941,48 @@ pub fn session_changes_by(
     }
 
     if untold_moves > 0 {
-        mark_moves_from_before(root, &mut files, session_started_at, deadline);
+        mark_moves_from_before(root, &mut files, &moves, deadline);
     }
+    hash_moved_files_by_content(root, &mut files, want_content, deadline)?;
 
-    files.extend(untracked_changes(root, &others, session_started_at, want_content, want_lines, deadline)?);
+    let mut untracked = untracked_changes(root, &others, session_started_at, want_content, want_lines, deadline)?;
+    for f in untracked.iter_mut().filter(|f| f.pre_session) {
+        f.pre_session = !moves.has_folder_of(&f.path);
+    }
+    files.extend(untracked);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files, untold_moves, lines_left_out })
 }
 
+/// Gives each moved file the `change_hash` it has as an untracked file, which
+/// it is until it is staged: a test run from before that has to count after.
+fn hash_moved_files_by_content(root: &Path, files: &mut [FileChange], want_content: WantContent<'_>, deadline: Instant) -> Result<()> {
+    let moved: Vec<String> = files.iter().filter(|f| f.status == FileStatus::Renamed).map(|f| f.path.clone()).collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let read = untracked_changes(root, &moved, None, want_content, &|_| false, deadline)?;
+    let mut hashes: std::collections::HashMap<String, String> = read.into_iter().map(|f| (f.path, f.change_hash)).collect();
+    for f in files.iter_mut().filter(|f| f.status == FileStatus::Renamed) {
+        if let Some(hash) = hashes.remove(&f.path) {
+            f.change_hash = hash;
+        }
+    }
+    Ok(())
+}
+
+/// How many bytes of files one patch of `without_patch` is asked for.
+const PATCH_PART_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The changed files of a session whose patch is more than git is read for
-/// (`MAX_CHILD_OUTPUT`): what a rule about files needs, without their lines.
-/// `change_hash` is of the content in the checkout, as for a binary file, so a
-/// test run and the Stop after it agree. The lines that are wanted are asked
-/// for on their own, and are left out when those are too many as well.
+/// (`MAX_CHILD_OUTPUT`), from patches of a few files each: those that are
+/// wanted. A file is told as in the one patch, whatever else has changed, so a
+/// test run and a Stop agree when only one of them saw a small change. A file
+/// whose own patch is too large is told by its content (`opaque_hash`), and
+/// its lines are left out.
 ///
-/// The files, `ChangeSet::untold_moves` and `ChangeSet::lines_left_out`. `None`
-/// when `git diff --raw` gives no answer that can be read.
+/// The files, `ChangeSet::untold_moves` and `ChangeSet::lines_left_out`.
 fn without_patch(
     root: &Path,
     base_rev: &str,
@@ -1934,45 +1990,67 @@ fn without_patch(
     patch_of: PatchOf<'_>,
     want_content: WantContent<'_>,
     want_lines: WantLines<'_>,
-) -> Option<(Vec<FileChange>, usize, bool)> {
+) -> Result<(Vec<FileChange>, usize, bool)> {
     let args = [&RAW_ARGS[..], &["-M100%", base_rev, "--"]].concat();
-    let listed = diff(&args).ok().filter(Output::ok)?;
-    let raws = parse_raw_diff(&listed.stdout)?;
+    let listed = diff(&args)?;
+    let raws = parse_raw_diff(&listed.stdout).filter(|_| listed.ok()).context("git diff --raw: not understood")?;
     let count = |status| raws.iter().filter(|raw| raw.file.status == status).count();
     let untold_moves = count(FileStatus::Deleted).min(count(FileStatus::Added));
 
-    let (wanted, others): (Vec<_>, Vec<_>) = raws.iter().partition(|raw| raw.has_new_content() && want_lines(&raw.file.path));
-    let ends = |raws: &[&RawChange]| raws.iter().flat_map(|raw| [Some(raw.file.path.clone()), raw.file.old_path.clone()]).flatten().collect();
-    let paths: Vec<String> = ends(&wanted);
-    let mut lines: Option<std::collections::BTreeMap<String, FileChange>> = Some(Default::default());
-    if !paths.is_empty() {
-        lines = pathspecs(&paths, &ends(&others))
-            .and_then(|specs| patch_of(&specs, false).ok())
-            .map(|files| files.into_iter().map(|file| (file.path.clone(), file)).collect());
-    }
-    let lines_left_out = lines.is_none();
-    let mut lines = lines.unwrap_or_default();
-
-    let files = raws.into_iter().map(|raw| {
+    let mut lines_left_out = false;
+    let mut files: std::collections::BTreeMap<String, FileChange> = Default::default();
+    let mut parts: Vec<Vec<String>> = Vec::new();
+    let (mut part_bytes, mut part_names) = (0, 0);
+    for raw in raws {
         let mut file = raw.file.clone();
-        file.change_hash = match file.status {
-            FileStatus::Deleted => raw.hash_of_ids(),
-            FileStatus::Renamed => hash_of_a_plain_move(&file),
-            _ => {
-                let abs = root.join(&file.path);
-                match std::fs::symlink_metadata(&abs) {
-                    // A submodule is a folder.
-                    Ok(meta) if !meta.is_dir() => opaque_hash(&abs, &meta, want_content(&file.path)),
-                    _ => raw.hash_of_ids(),
+        let abs = root.join(&file.path);
+        let meta = std::fs::symlink_metadata(&abs).ok();
+        file.change_hash = match (&meta, file.status) {
+            (_, FileStatus::Renamed) => hash_of_a_plain_move(&file),
+            (Some(meta), FileStatus::Added | FileStatus::Modified | FileStatus::Untracked) if !meta.is_dir() => {
+                opaque_hash(&abs, meta, want_content(&file.path))
+            }
+            _ => raw.hash_of_ids(),
+        };
+        if raw.has_new_content() && (want_content(&file.path) || want_lines(&file.path)) {
+            if let Some(meta) = meta {
+                let name = file.path.len() + ":(top,literal)".len() + 1;
+                let is_full = part_bytes + meta.len() > PATCH_PART_BYTES || part_names + name > MAX_PATHSPEC_BYTES;
+                match parts.last_mut() {
+                    Some(part) if !is_full && part.len() < MAX_NAMED_FILES => part.push(file.path.clone()),
+                    _ => {
+                        (part_bytes, part_names) = (0, 0);
+                        parts.push(vec![file.path.clone()]);
+                    }
+                }
+                part_bytes += meta.len();
+                part_names += name;
+            } else {
+                // Not checked out: git may have to fetch it for its lines.
+                lines_left_out |= want_lines(&file.path);
+            }
+        }
+        files.insert(file.path.clone(), file);
+    }
+
+    let mut parts = std::collections::VecDeque::from(parts);
+    while let Some(part) = parts.pop_front() {
+        let specs: Vec<String> = part.iter().map(|path| format!(":(top,literal){path}")).collect();
+        match patch_of(&specs, false) {
+            Ok(told) => {
+                // A name matches what is below it too.
+                for file in told.into_iter().filter(|file| part.contains(&file.path)) {
+                    files.insert(file.path.clone(), file);
                 }
             }
-        };
-        if let Some(told) = lines.remove(&file.path) {
-            (file.lines, file.binary) = (told.lines, told.binary);
+            Err(e) if is_too_large(&e) => match part.as_slice() {
+                [path] => lines_left_out |= want_lines(path),
+                _ => parts.extend(part.into_iter().map(|path| vec![path])),
+            },
+            Err(e) => return Err(e),
         }
-        file
-    });
-    Some((files.collect(), untold_moves, lines_left_out))
+    }
+    Ok((files.into_values().collect(), untold_moves, lines_left_out))
 }
 
 /// A deleted file is the user's work from before the session (`pre_session`)
@@ -1980,10 +2058,10 @@ fn without_patch(
 /// then, as the one renamed file would be. For that git compares the worktree
 /// with HEAD, where all these files are here and none has to be fetched.
 /// Without an answer they stay the session's.
-fn mark_moves_from_before(root: &Path, files: &mut [FileChange], started: Option<u64>, deadline: Instant) {
+fn mark_moves_from_before(root: &Path, files: &mut [FileChange], moves: &Moves<'_>, deadline: Instant) {
     let from_before: HashSet<String> = files
         .iter()
-        .filter(|f| f.status == FileStatus::Added && f.pre_session && !moved_since(started, root, &f.path))
+        .filter(|f| f.status == FileStatus::Added && f.pre_session && !moves.has(&f.path))
         .map(|f| f.path.clone())
         .collect();
     if from_before.is_empty() {
@@ -5846,7 +5924,15 @@ index 587be6b..0000000
         assert_eq!(with_lines, without_lines.files);
         assert_eq!(pulled.change_set(&pulled.sparse, &|_| false).unwrap(), without_lines);
         // Who wants everything of every file has it as in a full clone.
-        let everything = |dir: &Path| session_changes(dir, &pulled.base, None, far()).unwrap();
+        // But for the hash of a moved file, which is of the file where it is
+        // checked out.
+        let everything = |dir: &Path| {
+            let mut set = session_changes(dir, &pulled.base, None, far()).unwrap();
+            for file in set.files.iter_mut().filter(|f| f.status == FileStatus::Renamed && !pulled.sparse.join(&f.path).exists()) {
+                file.change_hash.clear();
+            }
+            set
+        };
         assert_eq!(everything(&pulled.sparse), everything(&pulled.full));
         pulled.remove();
     }
