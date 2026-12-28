@@ -278,6 +278,12 @@ pub trait HarnessAdapter: Sync {
     fn shared_hooks_differ(&self, _root: &Path, _plan: &Plan) -> Result<Option<bool>> {
         Ok(None)
     }
+    /// Whether the local file with this plan's stamp is another than this
+    /// version writes for the binary it names. Only asked of a harness that
+    /// may not load such a file, so that no hook can bring it up to date.
+    fn local_hooks_differ(&self, _root: &Path, _plan: &Plan) -> bool {
+        false
+    }
     /// Re-syncs hooks while preserving committed `--shared` mode when active:
     /// calls `sync_shared` if `has_shared_hooks(root)` is true, else `sync_in`.
     fn resync_preserving_mode(
@@ -396,6 +402,9 @@ impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
             return Vec::new();
         }
         self.0.installed_binaries(root)
+    }
+    fn local_hooks_differ(&self, root: &Path, plan: &Plan) -> bool {
+        self.local(root).is_ok() && self.0.local_hooks_differ(root, plan)
     }
     fn created_by_ratchet(&self, root: &Path) -> bool { self.0.created_by_ratchet(root) }
     fn post_sync_note(&self) -> Option<&'static str> { self.0.post_sync_note() }
@@ -760,6 +769,9 @@ impl HarnessAdapter for OpenCodeAdapter {
     }
     fn installed_binaries(&self, root: &Path) -> Vec<String> {
         opencode::installed_binaries(root)
+    }
+    fn local_hooks_differ(&self, root: &Path, plan: &Plan) -> bool {
+        opencode::differs(root, plan)
     }
     fn created_by_ratchet(&self, root: &Path) -> bool {
         opencode::created_by_ratchet(root)

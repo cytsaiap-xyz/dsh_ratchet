@@ -2,9 +2,11 @@
 //!
 //! Invoked by `.opencode/plugins/ratchet.ts` delegating OpenCode plugin hooks:
 //! - `tool.execute.before`: `{sessionID, callID?, cwd, tool, args}`
-//!   (`bash` -> `args.command`; `write`/`edit` -> `args.filePath`/`args.path`;
+//!   (`bash`, `shell` in OpenCode 2 -> `args.command`, run in `args.workdir`;
+//!   `write`/`edit` -> `args.filePath`/`args.path`;
 //!   `patch`/`apply_patch` -> every file `args.patchText` names)
 //! - `tool.execute.after`: `{sessionID, callID?, cwd, tool, args, output?, error?, metadata?}`
+//!   from OpenCode 1, with `result` for `output` and `metadata` from OpenCode 2
 //! - `session.created` / `session.start`: `{sessionID, cwd}`
 //!
 //! Out (ALWAYS exit 0 + JSON consumed by `.opencode/plugins/ratchet.ts`):
@@ -19,11 +21,12 @@ use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
 use crate::translate::{
-    allow_json, empty_json, extract_exit_code, extract_system_message, first_non_empty_str,
+    allow_json, call_workdir, empty_json, extract_exit_code, extract_system_message, first_non_empty_str,
     json_output, non_empty_error, non_empty_str, normalize_event_name, normalize_tool,
     parse_claude_pre_tool_output, pre_tool_translation, run_adapter_entry, take_post_response, take_tool_input_field,
     translate_input_bytes, EventMeta, HookTranslator, PreToolDecision, ToolMap, Translation,
 };
+use crate::stop::EXIT_STATUS_UNKNOWN;
 use crate::{Harness, Options};
 
 pub const HARNESS_ARG: &str = "opencode";
@@ -54,6 +57,50 @@ const TOOL_MAP: ToolMap<'static> = ToolMap {
 };
 
 struct OpenCodeTranslator;
+
+/// How a shell call ended, by what OpenCode says of it.
+#[derive(Debug, PartialEq, Eq)]
+enum ShellEnd {
+    Exited(i64),
+    /// Ended by a signal or at its timeout, so without an exit status.
+    Killed,
+    /// Moved to the background, or started there: not ended.
+    Running,
+    /// The answer does not say.
+    Unknown,
+}
+
+/// OpenCode 1 gives `metadata.exit`, a number or `null`. OpenCode 2 gives
+/// `result.output.exitCode`, the same, and names the shell (`shellID`) only
+/// while the command still runs.
+fn shell_end(payload: &Value) -> ShellEnd {
+    let result = payload.get("result");
+    let output = result.and_then(|r| r.get("output"));
+    let metadata = result.and_then(|r| r.get("metadata")).or_else(|| payload.get("metadata"));
+    let names_shell = |v: Option<&Value>| v.and_then(|v| v.get("shellID")).is_some_and(|id| !id.is_null());
+    if names_shell(output) || (result.is_some() && names_shell(metadata)) {
+        return ShellEnd::Running;
+    }
+    if let Some(code) = extract_exit_code(payload, &["metadata"]) {
+        return ShellEnd::Exited(code);
+    }
+    match output.and_then(|o| o.get("exitCode")).or_else(|| metadata.and_then(|m| m.get("exit"))) {
+        Some(status) => status.as_i64().map_or(ShellEnd::Killed, ShellEnd::Exited),
+        None => ShellEnd::Unknown,
+    }
+}
+
+/// The text of an OpenCode 2 `result` as the response of a shell call, marked
+/// when no exit status came with it: then the text has to tell.
+fn result_response(result: &Value, end: &ShellEnd) -> Value {
+    let output = result.get("output");
+    let text = output.and_then(Value::as_str).or_else(|| output.and_then(|o| o.get("output")).and_then(Value::as_str));
+    let mut response = json!({ "stdout": text.unwrap_or_default() });
+    if *end == ShellEnd::Unknown {
+        response[EXIT_STATUS_UNKNOWN] = Value::Bool(true);
+    }
+    response
+}
 
 /// Parses either an OpenCode plugin hook name (`tool.execute.before`,
 /// `tool.execute.after`, `session.created`, `session.start`, `session.idle`)
@@ -110,7 +157,17 @@ impl HookTranslator for OpenCodeTranslator {
             HookEventName::PreToolUse => {
                 let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;
                 let args = take_tool_input_field(payload, &["args", "tool_input", "toolInput"]);
-                return pre_tool_translation(meta, &tool_name, args, &TOOL_MAP);
+                if !SHELL_TOOLS.contains(&tool_name.as_str()) {
+                    return pre_tool_translation(meta, &tool_name, args, &TOOL_MAP);
+                }
+                // The project's plan judges the command, read from the
+                // directory it runs in, wherever that is.
+                let there = call_workdir(&args, &meta.cwd).map(|cwd| EventMeta { cwd, ..meta.clone() });
+                let norm = normalize_tool(&tool_name, args, &TOOL_MAP)?;
+                return Some(match there {
+                    None => Translation::single(meta.pre_tool(norm)),
+                    Some(there) => Translation::Batch(vec![meta.session_start(), there.pre_tool(norm)]),
+                });
             }
             HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
                 let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;
@@ -118,6 +175,14 @@ impl HookTranslator for OpenCodeTranslator {
                     return None;
                 }
                 let args = take_tool_input_field(payload, &["args", "tool_input", "toolInput"]);
+                let end = shell_end(payload);
+                if end == ShellEnd::Running {
+                    return None;
+                }
+                let meta = match call_workdir(&args, &meta.cwd) {
+                    Some(cwd) => EventMeta { cwd, ..meta },
+                    None => meta,
+                };
                 let norm = normalize_tool(&tool_name, args, &TOOL_MAP)?;
                 if event == HookEventName::PostToolUseFailure {
                     meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
@@ -130,15 +195,21 @@ impl HookTranslator for OpenCodeTranslator {
                     let failed_err = payload
                         .get("error")
                         .and_then(non_empty_error)
-                        .or_else(|| {
-                            extract_exit_code(payload, &["metadata"])
-                                .filter(|&c| c != 0)
-                                .map(|c| format!("Exit code {c}"))
+                        .or_else(|| match end {
+                            ShellEnd::Exited(0) | ShellEnd::Unknown | ShellEnd::Running => None,
+                            ShellEnd::Exited(code) => Some(format!("Exit code {code}")),
+                            ShellEnd::Killed => Some("ended without an exit status".to_owned()),
                         })
                         .or_else(|| is_error.then(|| "tool failed".to_owned()));
                     match failed_err {
                         Some(err) => meta.post_tool_failure(norm, Some(err)),
-                        None => meta.post_tool(norm, take_post_response(payload, &["output", "tool_response"])),
+                        None => {
+                            let response = match payload.get("result") {
+                                Some(result) => Some(result_response(result, &end)),
+                                None => take_post_response(payload, &["output", "tool_response"]),
+                            };
+                            meta.post_tool(norm, response)
+                        }
                     }
                 }
             }
@@ -273,6 +344,49 @@ mod tests {
         assert_eq!(ev, HookEventName::PostToolUse);
         let p: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(p["tool_response"]["stdout"], "PASS");
+    }
+
+    /// How a shell call ended, in the words of OpenCode 1 and 2.
+    #[test]
+    fn a_shell_call_counts_by_how_it_ended() {
+        let end = |payload: Value| shell_end(&payload);
+        // OpenCode 1.
+        assert_eq!(end(json!({ "metadata": { "exit": 0 } })), ShellEnd::Exited(0));
+        assert_eq!(end(json!({ "metadata": { "exit": 2 } })), ShellEnd::Exited(2));
+        assert_eq!(end(json!({ "metadata": { "exit": null } })), ShellEnd::Killed);
+        assert_eq!(end(json!({ "output": "ok", "metadata": {} })), ShellEnd::Unknown);
+        // OpenCode 2.
+        let v2 = |output: Value, metadata: Value| end(json!({ "result": { "output": output, "metadata": metadata } }));
+        assert_eq!(v2(json!({ "output": "ok", "exitCode": 0 }), json!({ "status": "completed", "exit": 0 })), ShellEnd::Exited(0));
+        assert_eq!(v2(json!({ "output": "", "exitCode": 1 }), Value::Null), ShellEnd::Exited(1));
+        assert_eq!(v2(json!({ "output": "", "exitCode": null, "killed": true }), Value::Null), ShellEnd::Killed);
+        assert_eq!(v2(json!({ "output": "", "exitCode": null, "shellID": "sh_1" }), Value::Null), ShellEnd::Running);
+        assert_eq!(v2(json!("text"), json!({ "status": "running", "shellID": "sh_1" })), ShellEnd::Running);
+        assert_eq!(v2(json!("text"), Value::Null), ShellEnd::Unknown);
+    }
+
+    #[test]
+    fn translates_opencode_2_shell_results() {
+        let after = |result: Value| {
+            let payload = json!({
+                "sessionID": "oc-2", "callID": "c", "cwd": "/repo", "tool": "shell",
+                "args": { "command": "pnpm test", "workdir": "packages/api" }, "result": result,
+            });
+            translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&payload).unwrap())
+                .map(|(event, bytes)| (event, serde_json::from_slice::<Value>(&bytes).unwrap()))
+        };
+        let (event, p) = after(json!({ "output": { "output": "PASS", "exitCode": 0 } })).unwrap();
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert_eq!(p["tool_response"], json!({ "stdout": "PASS" }));
+        assert!(std::path::Path::new(p["cwd"].as_str().unwrap()).ends_with("repo/packages/api"), "{p}");
+        let (event, _) = after(json!({ "output": { "output": "FAIL", "exitCode": 1 } })).unwrap();
+        assert_eq!(event, HookEventName::PostToolUseFailure);
+        let (event, _) = after(json!({ "output": { "output": "", "exitCode": null } })).unwrap();
+        assert_eq!(event, HookEventName::PostToolUseFailure);
+        assert!(after(json!({ "output": { "output": "", "exitCode": null, "shellID": "sh_1" } })).is_none(), "still running");
+        let (event, p) = after(json!({ "output": "PASS" })).unwrap();
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert_eq!(p["tool_response"][EXIT_STATUS_UNKNOWN], true);
     }
 
     #[test]

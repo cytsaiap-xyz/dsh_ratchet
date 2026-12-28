@@ -168,17 +168,45 @@ pub(crate) struct FailTarget {
     surface: &'static str,
     /// `tool_use_id`: several handlers failing on one call count once.
     call: Option<String>,
+    /// A Stop of a turn that a block already keeps going. When it gets no
+    /// answer either, `fail_closed` lets it end: the breaker does not count
+    /// these, so nothing else would.
+    continued: bool,
+}
+
+/// The error of a call that needed `git` and got no answer from it: a slow
+/// disk, a large change, a repository `git` refuses. The call is let through
+/// and the user is told, but nothing is wrong with Ratchet, and the rules that
+/// need no `git` work, so the breaker does not count it.
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// What `git` answered, or a `NoAnswer` with the same text.
+pub(crate) fn answered<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    result.map_err(|e| NoAnswer(format!("{e:#}")).into())
 }
 
 impl FailTarget {
     fn record(&self, reason: &str) {
-        state::record_fail_open(
-            &self.state_dir,
-            &self.session_id,
-            self.surface,
-            reason,
-            self.call.as_deref(),
-        );
+        self.record_with(state::record_fail_open, reason);
+    }
+
+    /// The call was let through because it ran out of time, or `git` gave no
+    /// answer: the breaker does not count it.
+    fn record_unanswered(&self, reason: &str) {
+        self.record_with(state::record_unanswered, reason);
+    }
+
+    fn record_with(&self, record: fn(&Path, &str, &str, &str, Option<&str>), reason: &str) {
+        record(&self.state_dir, &self.session_id, self.surface, reason, self.call.as_deref());
     }
 
     /// The watchdog answered for the repository's strictness (a deny or a
@@ -528,9 +556,10 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
             }
             // `try_lock`: never wait on a main thread that is stuck.
             let target = WATCHDOG_TARGET.try_lock().ok().and_then(|guard| guard.clone());
-            let Some(mut out) = answer else {
+            let ends = ev == HookEventName::Stop && target.as_ref().is_some_and(|t| t.continued);
+            let Some(mut out) = answer.filter(|_| !ends) else {
                 if let Some(target) = &target {
-                    target.record("internal deadline exceeded");
+                    target.record_unanswered("internal deadline exceeded");
                 }
                 return 0;
             };
@@ -778,11 +807,15 @@ fn finish_caught_dispatch(
     fail_closed: bool,
     hint_cwd: Option<&Path>,
 ) -> HookOutput {
+    let mut counts = true;
     let reason = match result {
         // An async handler's output would reach the model: print nothing.
         Ok(Ok(_)) if options.quiet => return HookOutput::silent(),
         Ok(Ok(output)) => return output,
-        Ok(Err(err)) => format!("{err:#}"),
+        Ok(Err(err)) => {
+            counts = !err.is::<NoAnswer>();
+            format!("{err:#}")
+        }
         Err(panic) => {
             let text = panic
                 .downcast_ref::<&str>()
@@ -794,9 +827,13 @@ fn finish_caught_dispatch(
     };
     if let Some(target) = &target {
         // Recording must not turn into a failure of its own.
-        let _ = catch_unwind(AssertUnwindSafe(|| target.record(&reason)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if counts { target.record(&reason) } else { target.record_unanswered(&reason) }
+        }));
     }
+    let ends = !counts && target.as_ref().is_some_and(|t| t.continued);
     let should_fail_closed = !options.quiet
+        && !ends
         && (fail_closed
             || catch_unwind(AssertUnwindSafe(|| repo_has_fail_closed(hint_cwd))).unwrap_or(false));
     if should_fail_closed {
@@ -1056,6 +1093,7 @@ fn prepare_session_run(
             session_id: session_id.to_owned(),
             surface: event.as_str(),
             call: call.clone(),
+            continued: matches!(parsed, HookEvent::Stop(input) if input.stop_hook_active),
         };
         if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
             *slot = Some(fail_target.clone());

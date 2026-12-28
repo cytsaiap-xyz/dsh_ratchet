@@ -11,7 +11,8 @@
 //! manifest.json                what `init`/`sync` wrote, for `uninstall`
 //! ```
 //!
-//! Appends are single `O_APPEND` writes of at most `MAX_APPEND_BYTES`; no
+//! Appends are single `O_APPEND` writes of at most `MAX_APPEND_BYTES`
+//! (`MAX_SESSION_LINE_BYTES` for a line of a session file); no
 //! locks; a torn or unparseable line is ignored when reading. Session ids
 //! are sanitised to `[A-Za-z0-9_-]` for file names.
 
@@ -23,7 +24,7 @@ mod session;
 
 pub use breaker::{
     breaker_tripped, mark_config_shown, mark_replaced_shown, note_config_problem, note_healthy,
-    note_replaced_rules, record_fail_open, take_label,
+    note_replaced_rules, record_fail_open, record_unanswered, take_label,
 };
 pub use events::{
     append_event, append_events, last_blocked_call, last_blocked_pre_tool_use, read_events, read_events_back,
@@ -321,6 +322,29 @@ mod tests {
         remove_state(&dir).unwrap();
         remove_state(&dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    /// A call that got no answer in time is logged and shown like an internal
+    /// error, and leaves the rules on however often it happens.
+    #[test]
+    fn a_call_without_an_answer_is_reported_and_never_trips() {
+        let dir = temp_dir("state-unanswered");
+        for i in 0..10 {
+            record_unanswered(&dir, "s", "PostToolUse", "git: timed out", Some(&format!("toolu_{i}")));
+        }
+        record_unanswered(&dir, "s", "PostToolUse", "git: timed out", Some("toolu_1"));
+        assert!(!breaker_tripped(&dir, "s"));
+        assert_eq!(load_overrides(&dir), Overrides::default());
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 10);
+        assert!(events.iter().all(|e| e.kind == EventKind::FailOpen && e.detail == "git: timed out"));
+        assert_eq!(take_label(&dir, "s"), Some(10));
+        // Internal errors of the same session count from zero.
+        record_fail_open(&dir, "s", "Stop", "x", None);
+        record_fail_open(&dir, "s", "Stop", "x", None);
+        assert!(!breaker_tripped(&dir, "s"));
+        record_fail_open(&dir, "s", "Stop", "x", None);
+        assert!(breaker_tripped(&dir, "s"));
     }
 
     /// Review finding: two handlers failing on one tool call counted twice

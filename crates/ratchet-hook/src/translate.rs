@@ -160,6 +160,8 @@ impl EventMeta {
 
 /// Output of translating a harness payload: either a single event or a batch
 /// of `PreToolUse` events evaluated against one loaded plan (Codex `apply_patch`).
+/// The first event of a batch names the repository; one that is no
+/// `PreToolUse` does only that.
 pub(crate) enum Translation {
     Single(Box<TranslatedEvent>),
     Batch(Vec<TranslatedEvent>),
@@ -641,6 +643,24 @@ pub(crate) fn normalize_tool(
         return Some(NormalizedTool::read(file_path));
     }
     (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
+}
+
+/// The working directory a shell call names for itself (`workdir`, or
+/// `working_directory` as a `local_shell` action names it), unless it is
+/// the event's `cwd`. Codex 0.177 sends the call's directory as the event's
+/// `cwd` and no `workdir`; an older or other client may send it here, and
+/// OpenCode does.
+pub(crate) fn call_workdir(tool_input: &Value, cwd: &str) -> Option<String> {
+    let dir = non_empty_str(tool_input, "workdir").or_else(|| non_empty_str(tool_input, "working_directory"))?;
+    let same = !cwd.is_empty() && (dir == cwd || dir.trim_end_matches('/') == cwd.trim_end_matches('/'));
+    if same || dir == "." {
+        return None;
+    }
+    // This is a literal path, not a shell operand. A synthetic `cd` would
+    // lose Windows drive paths and names containing glob characters.
+    let path = std::path::Path::new(cwd).join(dir);
+    let path = if path.is_absolute() { path } else { std::env::current_dir().ok()?.join(path) };
+    path.into_os_string().into_string().ok()
 }
 
 /// Tools whose input is a patch in the `apply_patch` format, where an adapter
