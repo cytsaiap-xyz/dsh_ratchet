@@ -511,7 +511,7 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{git, scratch};
+    use crate::testutil::committed;
     use std::path::PathBuf;
 
     const PUBLISH_AND_MIGRATIONS: &str = r#"ratchet: 1
@@ -533,6 +533,28 @@ checks:
     message: "Migrations are append-only."
     tests:
       match: ["db/migrations/001.sql"]
+      no_match: ["src/a.ts"]
+"#;
+
+    const WRITE_RULES: &str = r#"ratchet: 1
+checks:
+  - id: no-lockfile-edit
+    kind: action
+    from: { source: AGENTS.md, quote: "Do not hand-edit pnpm-lock.yaml" }
+    level: enforce
+    match: { write: ["pnpm-lock.yaml"] }
+    message: "Do not hand-edit pnpm-lock.yaml."
+    tests:
+      match: ["pnpm-lock.yaml"]
+      no_match: ["src/a.ts"]
+  - id: no-env-write
+    kind: action
+    from: { source: AGENTS.md, quote: "Never write .env files" }
+    level: enforce
+    match: { write: [".env", ".env.*"] }
+    message: "Never edit .env files."
+    tests:
+      match: [".env", ".env.local"]
       no_match: ["src/a.ts"]
 "#;
 
@@ -697,9 +719,7 @@ checks:
     }
 
     fn temp_repo_with(tag: &str, checks: &str) -> PathBuf {
-        let dir = temp_write_rule_repo(tag);
-        std::fs::write(dir.join(".ratchet/checks.yaml"), checks).unwrap();
-        dir
+        committed(tag, &[("src/a.ts", "export const a = 1;\n"), (".ratchet/checks.yaml", checks)])
     }
 
     fn codex_pre(dir: &std::path::Path, tool_name: &str, tool_input: Value) -> HookOutput {
@@ -848,42 +868,6 @@ checks:
         assert_eq!(forms(json!(["FOO=1", "npm", "i"])).0, "'FOO=1' npm i");
     }
 
-    fn temp_write_rule_repo(tag: &str) -> PathBuf {
-        let dir = scratch(tag);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]);
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
-            r#"ratchet: 1
-checks:
-  - id: no-lockfile-edit
-    kind: action
-    from: { source: AGENTS.md, quote: "Do not hand-edit pnpm-lock.yaml" }
-    level: enforce
-    match: { write: ["pnpm-lock.yaml"] }
-    message: "Do not hand-edit pnpm-lock.yaml."
-    tests:
-      match: ["pnpm-lock.yaml"]
-      no_match: ["src/a.ts"]
-  - id: no-env-write
-    kind: action
-    from: { source: AGENTS.md, quote: "Never write .env files" }
-    level: enforce
-    match: { write: [".env", ".env.*"] }
-    message: "Never edit .env files."
-    tests:
-      match: [".env", ".env.local"]
-      no_match: ["src/a.ts"]
-"#,
-        )
-        .unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        dir
-    }
-
     #[test]
     fn translates_deny_warn_allow_and_stop_block() {
         let denied = translate_output(HookEventName::PreToolUse, &HookOutput::deny("Use pnpm."));
@@ -977,7 +961,7 @@ checks:
 
     #[test]
     fn apply_patch_that_moves_a_file_onto_a_protected_path_is_denied() {
-        let dir = temp_write_rule_repo("apply-patch");
+        let dir = temp_repo_with("apply-patch", WRITE_RULES);
         let patch = |to: &str| json!({ "command": format!("*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: {to}\n*** End Patch") });
         assert!(is_denied(&codex_pre(&dir, "apply_patch", patch(".env.local"))));
         assert_eq!(codex_pre(&dir, "apply_patch", patch("src/b.ts")), HookOutput::silent());
@@ -986,9 +970,8 @@ checks:
 
     #[test]
     fn apply_patch_batch_handles_many_files_and_collects_warnings() {
-        let dir = temp_write_rule_repo("apply-patch-batch");
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
+        let dir = temp_repo_with(
+            "apply-patch-batch",
             r#"ratchet: 1
 checks:
   - id: warn-generated
@@ -1010,8 +993,7 @@ checks:
       match: [".env"]
       no_match: ["src/a.ts"]
 "#,
-        )
-        .unwrap();
+        );
         let opts = Options { harness: Harness::Codex, ..Options::default() };
 
         // 20-file patch touching benign files + two warned files -> allowed with deduplicated warning.

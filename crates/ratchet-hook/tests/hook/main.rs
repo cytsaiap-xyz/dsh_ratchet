@@ -5,6 +5,7 @@
 //! ratchet-hook` builds and `--test hook` alone does not.
 #![forbid(unsafe_code)]
 
+mod shell;
 mod support;
 
 mod hooks;

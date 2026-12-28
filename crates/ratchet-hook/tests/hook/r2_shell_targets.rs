@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use ratchet_core::types::{HookEventName, HookOutput};
-use serde_json::{json, Value};
+use ratchet_core::types::HookOutput;
 
-use crate::support::{git, scratch, write};
+use crate::shell::{bash, deny_reason};
+use crate::support::committed;
 
 /// Read and write rules on `.env` and `migrations/`, and a rule on `npm`;
 /// `ON_OPAQUE` is replaced with the policy of all three.
@@ -78,39 +78,12 @@ impl Drop for Repo {
 
 /// A committed repo with the rules at `on_opaque` policy `policy`.
 fn repo(name: &str, policy: &str) -> Repo {
-    let dir = Repo(scratch(name));
-    git(&dir, &["init", "-q", "-b", "main"]);
-    write(&dir, ".ratchet/checks.yaml", &CHECKS.replace("ON_OPAQUE", policy));
-    write(&dir, "AGENTS.md", AGENTS);
-    write(&dir, "migrations/001.sql", "create table a (id int);\n");
-    write(&dir, "src/a.ts", "export const a = 1;\n");
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "base"]);
-    dir
-}
-
-fn bash(dir: &Path, command: &str) -> HookOutput {
-    let id = format!("toolu_{}", crate::support::next());
-    let payload = json!({
-        "session_id": "s1",
-        "transcript_path": "/nowhere/transcript.jsonl",
-        "cwd": dir.to_str().unwrap(),
-        "permission_mode": "default",
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": command },
-        "tool_use_id": id,
-    });
-    ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), None)
-}
-
-/// The reason of a deny; panics on anything else.
-fn deny_reason(out: &HookOutput, command: &str) -> String {
-    assert_eq!(out.exit_code, 0, "{command}: a deny is JSON on exit 0");
-    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("{command}: no deny JSON: {out:?}"));
-    let h = &v["hookSpecificOutput"];
-    assert_eq!(h["permissionDecision"], "deny", "{command}");
-    h["permissionDecisionReason"].as_str().unwrap().to_owned()
+    Repo(committed(name, &[
+        (".ratchet/checks.yaml", &CHECKS.replace("ON_OPAQUE", policy)),
+        ("AGENTS.md", AGENTS),
+        ("migrations/001.sql", "create table a (id int);\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+    ]))
 }
 
 fn denied_by(dir: &Path, command: &str, rule: &str) {

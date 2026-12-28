@@ -396,23 +396,13 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{git, scratch};
+    use crate::testutil::committed;
 
     #[test]
     fn stop_blocks_again_on_execution_num_after_failing_test() {
-        let dir = scratch("agy");
+        let checks = "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}).\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n";
+        let dir = committed("agy", &[("src/a.ts", "export const a = 1;\n"), (".ratchet/checks.yaml", checks)]);
         let artifacts = dir.join("artifacts");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]);
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
-            "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}).\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
-        )
-        .unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
 
         let opts = Options { harness: Harness::Antigravity, ..Options::default() };
         let start = json!({ "conversationId": "c1", "cwd": dir });
