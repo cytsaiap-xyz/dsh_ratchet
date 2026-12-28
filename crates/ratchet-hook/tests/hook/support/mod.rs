@@ -54,6 +54,18 @@ pub fn write(dir: &Path, rel: &str, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
+/// A repository with `files`, each a path and its content, in one commit.
+pub fn committed(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    for (rel, content) in files {
+        write(&dir, rel, content);
+    }
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
 /// Writes the program `path` through a child process, so that this one never
 /// has it open for writing. A command another test starts at that moment
 /// would inherit the open file until its own program runs, and running

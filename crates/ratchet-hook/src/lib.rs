@@ -120,24 +120,13 @@ mod testutil;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{git, scratch};
+    use crate::testutil::committed;
     use ratchet_core::types::HookEventName;
     use std::path::PathBuf;
 
     fn temp_repo(tag: &str) -> PathBuf {
-        let dir = scratch(tag);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]);
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
-            "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}). Run `pnpm test`.\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
-        )
-        .unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        dir
+        let checks = "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}). Run `pnpm test`.\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n";
+        committed(tag, &[("src/a.ts", "export const a = 1;\n"), (".ratchet/checks.yaml", checks)])
     }
 
     #[test]

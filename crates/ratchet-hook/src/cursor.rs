@@ -31,8 +31,8 @@ use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
 use crate::translate::{
-    allow_json, empty_json, extract_exit_code, extract_system_message, extract_write_path,
-    first_non_empty_str, json_output, non_empty_error, non_empty_str, normalize_event_name,
+    allow_json, empty_json, extract_exit_code, extract_system_message, first_non_empty_str,
+    json_output, non_empty_error, non_empty_str, normalize_event_name,
     parse_claude_pre_tool_output, run_adapter_entry, take_post_response, translate_input_bytes,
     EventMeta, HookTranslator, NormalizedTool, PreToolDecision, Translation,
 };
@@ -98,7 +98,7 @@ fn extract_cwd(payload: &Value) -> String {
 }
 
 fn cursor_write_path(payload: &Value, tool_input: &Value) -> Option<String> {
-    extract_write_path(tool_input, &WRITE_PATH_KEYS).or_else(|| non_empty_str(payload, "file_path"))
+    first_non_empty_str(tool_input, &WRITE_PATH_KEYS).or_else(|| non_empty_str(payload, "file_path"))
 }
 
 fn is_after_shell_payload(payload: &Value) -> bool {
@@ -129,14 +129,6 @@ impl HookTranslator for CursorTranslator {
 
     fn corrupt_fallback(&self, _event: HookEventName) -> HookOutput {
         HookOutput::silent()
-    }
-
-    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
-        match event {
-            HookEventName::PreToolUse => allow_json("permission", "allow"),
-            HookEventName::Stop => empty_json(),
-            _ => HookOutput::silent(),
-        }
     }
 
     fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
@@ -245,14 +237,8 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
     translate_input_bytes(&CursorTranslator, event, stdin)
 }
 
-/// Translates a Claude-shaped `HookOutput` into the Cursor output contract:
-/// - `PreToolUse` Deny -> `{"permission":"deny","user_message":"...","agent_message":"..."}`
-/// - `PreToolUse` Ask -> `{"permission":"ask","user_message":"...","agent_message":"..."}`
-/// - `PreToolUse` Warn -> `{"permission":"allow","user_message":"..."}`
-/// - `PreToolUse` Allow -> `{"permission":"allow"}`
-/// - `Stop` Block -> `{"followup_message":"..."}`
-/// - `Stop` Warn -> `{"user_message":"..."}`
-/// - `Stop` Allow -> `{}`
+/// Translates a Claude-shaped `HookOutput` into the Cursor output contract
+/// (see the module's documentation).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
     match event {
         HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {

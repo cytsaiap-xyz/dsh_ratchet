@@ -2,50 +2,13 @@
 //! `on_opaque` reads behind a program, and the switches of `git clean` and
 //! `git rm` by any unique start.
 
+use super::tests::{cmd, rule, strs};
 use super::*;
-use crate::types::{Fixtures, OpaquePolicy, Provenance, RuleSpec, Scope};
-
-fn cmd(program: &str, args: &[&str]) -> SimpleCommand {
-    let mut text = program.to_owned();
-    for a in args {
-        text.push(' ');
-        text.push_str(a);
-    }
-    SimpleCommand {
-        program: program.to_owned(),
-        program_raw: program.to_owned(),
-        args: args.iter().map(|a| (*a).to_owned()).collect(),
-        text,
-        ..SimpleCommand::default()
-    }
-}
+use crate::types::OpaquePolicy;
 
 fn with_env(mut c: SimpleCommand, env: &[(&str, &str)]) -> SimpleCommand {
     c.env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     c
-}
-
-fn rule(id: &str, m: ActionMatch) -> Rule {
-    Rule {
-        id: id.to_owned(),
-        kind: Kind::Action,
-        level: Level::Enforce,
-        from: Provenance { source: "AGENTS.md".to_owned(), quote: "q".to_owned(), line: None },
-        scope: Scope::default(),
-        message: "{{program}} is not allowed here.".to_owned(),
-        fix: None,
-        spec: RuleSpec::Action(ActionSpec { matcher: m, suggest: BTreeMap::new() }),
-        tests: Fixtures::None,
-        demote_reason: None,
-        max_level: None,
-        fail_closed: false,
-        on_opaque: OpaquePolicy::Allow,
-        locked: false,
-    }
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// A stand-in for the lexer: `;` ends a command, blanks part words.
@@ -64,7 +27,7 @@ fn lex(script: &str) -> ScriptRead {
 }
 
 fn strict_npm() -> Plan {
-    let mut strict = rule("no-npm", ActionMatch { program: strs(&["npm"]), ..ActionMatch::default() });
+    let mut strict = rule("no-npm", Level::Enforce, ActionMatch { program: strs(&["npm"]), ..ActionMatch::default() });
     strict.on_opaque = OpaquePolicy::Deny;
     Plan { version: 1, rules: vec![strict], source_hash: String::new(), replaces_personal: false }
 }
@@ -124,7 +87,7 @@ fn a_strict_rule_does_not_read_the_data_a_program_sends_as_a_script() {
 }
 
 fn switch_rule(flags: &[&str]) -> Rule {
-    rule("no-clean", ActionMatch { program: strs(&["git"]), flags: strs(flags), ..ActionMatch::default() })
+    rule("no-clean", Level::Enforce, ActionMatch { program: strs(&["git"]), flags: strs(flags), ..ActionMatch::default() })
 }
 
 #[test]
@@ -147,7 +110,7 @@ fn git_clean_and_git_rm_take_a_switch_by_a_unique_start() {
 #[test]
 fn git_clean_told_not_to_require_force_has_its_force() {
     let fd = switch_rule(&["-fd"]);
-    let init = rule("no-clean", ActionMatch {
+    let init = rule("no-clean", Level::Enforce, ActionMatch {
         program: strs(&["git"]),
         flags: strs(&["-f", "--force"]),
         subcommand: strs(&["clean"]),

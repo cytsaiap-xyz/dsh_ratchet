@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 #[cfg(unix)]
 use crate::support::write_executable;
-use crate::support::{git, git_command, scratch, write};
+use crate::support::{committed, git, git_command, scratch, write};
 
 struct Levels {
     npm: &'static str,
@@ -99,14 +99,7 @@ const AGENTS: &str = "# Rules\n\nAlways use pnpm, never npm.\nDo not use yarn.\n
 
 /// A committed repo with the rules and one source file.
 fn repo(name: &str, levels: &Levels) -> PathBuf {
-    let dir = scratch(name);
-    git(&dir, &["init", "-q", "-b", "main"]);
-    write(&dir, ".ratchet/checks.yaml", &checks(levels));
-    write(&dir, "AGENTS.md", AGENTS);
-    write(&dir, "src/a.ts", "export const a = 1;\n");
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "base"]);
-    dir
+    custom_repo(name, &checks(levels))
 }
 
 fn common(dir: &Path, session: &str, event: &str) -> Value {
@@ -1576,19 +1569,10 @@ fn watchdog_ends_a_stuck_process_with_exit_zero() {
 
 /// A repository with one enforced rule against `npm`, and `extra` lines on it.
 fn npm_repo(name: &str, extra: &str) -> PathBuf {
-    let dir = scratch(name);
-    git(&dir, &["init", "-q", "-b", "main"]);
-    write(
-        &dir,
-        ".ratchet/checks.yaml",
-        &format!(
-            "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: {{ source: AGENTS.md, quote: \"Always use pnpm, never npm.\" }}\n    level: enforce\n{extra}    match: {{ program: [npm] }}\n    message: \"This repo uses pnpm.\"\n    tests:\n      match: [\"npm i zod\"]\n      no_match: [\"pnpm i zod\"]\n"
-        ),
+    let checks = format!(
+        "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: {{ source: AGENTS.md, quote: \"Always use pnpm, never npm.\" }}\n    level: enforce\n{extra}    match: {{ program: [npm] }}\n    message: \"This repo uses pnpm.\"\n    tests:\n      match: [\"npm i zod\"]\n      no_match: [\"pnpm i zod\"]\n"
     );
-    write(&dir, "AGENTS.md", AGENTS);
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "base"]);
-    dir
+    committed(name, &[(".ratchet/checks.yaml", &checks), ("AGENTS.md", AGENTS)])
 }
 
 fn decision(r: &Ran) -> (String, String) {
@@ -1738,10 +1722,8 @@ fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
         std::fs::create_dir_all(dir.join(format!("d/{i}"))).unwrap();
         symlink(format!("d/{i}"), dir.join(format!("l{i}"))).unwrap();
     }
-    let line = many_removals("", 0, "");
     let names: Vec<String> = (0..4500).map(|i| format!("l{i}/a")).collect();
-    let mut line: Vec<String> = std::iter::once(line).filter(|l| !l.is_empty()).collect();
-    line.extend(names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))));
+    let line: Vec<String> = names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))).collect();
     let line = line.join("; ");
     assert!(line.len() < 64 * 1024);
     let payload = with(common(&dir, "budget", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": line } }));
@@ -1878,7 +1860,6 @@ fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
     // the breaker does not count it.
     let dir = npm_repo("late-deny", "");
     let state = scratch("late-deny-state");
-    //
     // The watchdog starts its load one deadline after the main thread's, so
     // the main thread has that long to get from its plan to its answer: a
     // second here. (At 200 ms a busy Windows runner lost the race.)
@@ -2725,19 +2706,8 @@ fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
         "tool_input": { "command": "npm install zod" }
     }))
     .unwrap();
-    let denied = ratchet_hook::handle_with(HookEventName::PreToolUse, &deny_payload, &codex_opts);
-    assert_eq!(denied.exit_code, 0, "{denied:?}");
-    assert!(denied.stderr.is_empty());
-    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
-    assert_eq!(dv["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(dv["hookSpecificOutput"]["permissionDecision"], "deny");
-    assert!(
-        dv["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("pnpm"),
-        "{dv}"
-    );
+    let reason = deny_reason(&ratchet_hook::handle_with(HookEventName::PreToolUse, &deny_payload, &codex_opts));
+    assert!(reason.contains("pnpm"), "{reason}");
 
     // PreToolUse Write Deny on .env.
     let write_deny = serde_json::to_vec(&json!({
@@ -2747,17 +2717,8 @@ fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
         "tool_input": { "file_path": dir.join(".env") }
     }))
     .unwrap();
-    let wd = ratchet_hook::handle_with(HookEventName::PreToolUse, &write_deny, &codex_opts);
-    assert_eq!(wd.exit_code, 0, "{wd:?}");
-    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
-    assert_eq!(wdv["hookSpecificOutput"]["permissionDecision"], "deny");
-    assert!(
-        wdv["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains(".env"),
-        "{wdv}"
-    );
+    let reason = deny_reason(&ratchet_hook::handle_with(HookEventName::PreToolUse, &write_deny, &codex_opts));
+    assert!(reason.contains(".env"), "{reason}");
 
     // PreToolUse `apply_patch` targeting a protected file (`.env`) MUST be denied.
     let patch_deny = serde_json::to_vec(&json!({
@@ -2769,19 +2730,8 @@ fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
         }
     }))
     .unwrap();
-    let pd = ratchet_hook::handle_with(HookEventName::PreToolUse, &patch_deny, &codex_opts);
-    assert_eq!(pd.exit_code, 0, "{pd:?}");
-    assert!(pd.stderr.is_empty());
-    let pdv: Value = serde_json::from_str(&pd.stdout).unwrap();
-    assert_eq!(pdv["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(pdv["hookSpecificOutput"]["permissionDecision"], "deny");
-    assert!(
-        pdv["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains(".env"),
-        "{pdv}"
-    );
+    let reason = deny_reason(&ratchet_hook::handle_with(HookEventName::PreToolUse, &patch_deny, &codex_opts));
+    assert!(reason.contains(".env"), "{reason}");
 
     // PreToolUse `apply_patch` touching only unprotected files is allowed.
     let patch_allow = serde_json::to_vec(&json!({
@@ -2806,10 +2756,8 @@ fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
         "tool_input": { "command": "yarn add zod" }
     }))
     .unwrap();
-    let warned = ratchet_hook::handle_with(HookEventName::PreToolUse, &warn_payload, &codex_opts);
-    assert_eq!(warned.exit_code, 0, "{warned:?}");
-    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
-    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+    let warned = system_message(&ratchet_hook::handle_with(HookEventName::PreToolUse, &warn_payload, &codex_opts));
+    assert!(warned.contains("[no-yarn]"), "{warned}");
 
     // PreToolUse Allow -> silent + exit 0.
     let allow_payload = serde_json::to_vec(&json!({
@@ -2860,9 +2808,8 @@ fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
     };
     let start_stale = serde_json::to_vec(&json!({ "session_id": "cx-stale", "cwd": dir })).unwrap();
     let stale_out = ratchet_hook::handle_with(HookEventName::SessionStart, &start_stale, &stale_opts);
-    assert_eq!(stale_out.exit_code, 0);
-    let stv: Value = serde_json::from_str(&stale_out.stdout).unwrap();
-    assert!(stv["systemMessage"].as_str().unwrap().contains("hooks updated"), "{stv}");
+    let updated = system_message(&stale_out);
+    assert!(updated.contains("hooks updated"), "{updated}");
 
     // Real process invocation check for `--harness codex`.
     let proc_state = scratch("codex-proc-state");
@@ -3723,14 +3670,25 @@ fn repeat_deny_escalates_and_self_correction_is_counted_once() {
 // ---------------------------------------------------------------------------
 
 fn custom_repo(name: &str, checks_yaml: &str) -> PathBuf {
-    let dir = scratch(name);
-    git(&dir, &["init", "-q", "-b", "main"]);
-    write(&dir, ".ratchet/checks.yaml", checks_yaml);
-    write(&dir, "AGENTS.md", AGENTS);
-    write(&dir, "src/a.ts", "export const a = 1;\n");
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "base"]);
-    dir
+    committed(name, &[
+        (".ratchet/checks.yaml", checks_yaml),
+        ("AGENTS.md", AGENTS),
+        ("src/a.ts", "export const a = 1;\n"),
+    ])
+}
+
+/// Stores an approval for the next `remaining` calls that match it.
+fn approve(state_dir: &Path, rule_id: Option<String>, subject: &str, tool_kind: &str, remaining: u32) {
+    let now = state::now_secs();
+    let waiver = ratchet_core::types::Waiver {
+        rule_id,
+        subject: subject.to_owned(),
+        tool_kind: tool_kind.to_owned(),
+        created_at: now,
+        expires_at: now + 120,
+        remaining,
+    };
+    state::add_waiver(state_dir, waiver).unwrap();
 }
 
 fn ask_reason(out: &HookOutput) -> String {
@@ -3767,19 +3725,7 @@ fn gap1_shell_writes_respect_rules_ask_waivers_and_self_approval_guard() {
     assert!(both.contains("no-env-writes"), "{both}");
 
     // One-shot `ratchet approve --write .env` approves shell write once.
-    let now = state::now_secs();
-    state::add_waiver(
-        &state_of(&dir),
-        ratchet_core::types::Waiver {
-            rule_id: None,
-            subject: ".env".into(),
-            tool_kind: "write".into(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 1,
-        },
-    )
-    .unwrap();
+    approve(&state_of(&dir), None, ".env", "write", 1);
     let mut approved_call = common(&dir, "s1", "PreToolUse");
     approved_call["tool_name"] = json!("Bash");
     approved_call["tool_input"] = json!({ "command": "echo SECRET=1 > .env" });
@@ -3886,37 +3832,14 @@ checks:
     // `last_blocked_pre_tool_use` + `add_waiver` (simulating `ratchet approve` no-args).
     let (rule_id, detail) = state::last_blocked_pre_tool_use(&state_of(&deny_dir)).unwrap().unwrap();
     assert_eq!(rule_id.as_deref(), Some("opaque-command"));
-    let now = state::now_secs();
-    state::add_waiver(
-        &state_of(&deny_dir),
-        ratchet_core::types::Waiver {
-            rule_id,
-            subject: detail,
-            tool_kind: String::new(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 1,
-        },
-    )
-    .unwrap();
+    approve(&state_of(&deny_dir), rule_id, &detail, "", 1);
     let approved = bash(&deny_dir, "s1", opaque_cmd);
     assert!(system_message(&approved).contains("allowed once via approval (opaque-command)"));
     // Second call is denied again (one-shot).
     assert!(deny_reason(&bash(&deny_dir, "s1", opaque_cmd)).contains("blocked opaque command"));
 
     // Explicit command waiver (`ratchet approve 'eval "$DYNAMIC_CMD"'`, without `opaque:` prefix) also works.
-    state::add_waiver(
-        &state_of(&deny_dir),
-        ratchet_core::types::Waiver {
-            rule_id: None,
-            subject: opaque_cmd.into(),
-            tool_kind: "bash".into(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 1,
-        },
-    )
-    .unwrap();
+    approve(&state_of(&deny_dir), None, opaque_cmd, "bash", 1);
     assert!(system_message(&bash(&deny_dir, "s1", opaque_cmd)).contains("allowed once via approval"));
 }
 
@@ -4402,19 +4325,7 @@ checks:
     let (rule_id, detail) = state::last_blocked_pre_tool_use(&state_of(&dir)).unwrap().unwrap();
     assert_eq!(rule_id.as_deref(), Some("no-hardcoded-secret"));
     assert_eq!(detail, "src/a.ts", "PreToolUse event detail must be plain path without :line");
-    let now = state::now_secs();
-    state::add_waiver(
-        &state_of(&dir),
-        ratchet_core::types::Waiver {
-            rule_id,
-            subject: detail,
-            tool_kind: String::new(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 1,
-        },
-    )
-    .unwrap();
+    approve(&state_of(&dir), rule_id, &detail, "", 1);
     let ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&edit_bad).unwrap(), None);
     assert!(system_message(&ok).contains("allowed once via approval (no-hardcoded-secret)"));
 
@@ -4495,17 +4406,7 @@ checks:
 
 #[test]
 fn v013_self_tamper_xargs_opaque_and_windows_exe_are_blocked() {
-    let yaml = r#"ratchet: 1
-checks:
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Use pnpm instead of npm." }
-    level: enforce
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-"#;
-    let dir = custom_repo("v013-tamper", yaml);
+    let dir = npm_repo("v013-tamper", "");
 
     // Bug #2: xargs launching ratchet without a safe literal subcommand.
     for cmd in [
@@ -4568,23 +4469,14 @@ checks:
     message: "Use pnpm."
     tests: { match: ["npm i"], no_match: ["pnpm i"] }
 "#;
-    let yaml_s2 = r#"ratchet: 1
-checks:
-  - id: pnpm-only
-    kind: action
-    from: { source: AGENTS.md, quote: "Use pnpm instead of npm." }
-    level: enforce
-    match: { program: [npm] }
-    message: "Use pnpm."
-    tests: { match: ["npm i"], no_match: ["pnpm i"] }
-  - id: no-read-env
+    let yaml_s2 = format!("{yaml_s1}{}", r#"  - id: no-read-env
     kind: action
     from: { source: AGENTS.md, quote: "Never edit .env files." }
     level: enforce
     match: { read: [".env"] }
     message: "Do not read .env."
     tests: { match: [".env"], no_match: ["src/a.ts"] }
-"#;
+"#);
     let dir = custom_repo("v013-debounce-poison", yaml_s1);
     let sd = state_of(&dir);
     let plan1 = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
@@ -4594,7 +4486,7 @@ checks:
     assert_eq!(ratchet_io::harness::HarnessId::Claude.stamp(&dir).unwrap().as_deref(), Some(s1.as_str()));
 
     // Rules change to S2 -> hook auto-resyncs to S2 and writes debounce = S2.
-    write(&dir, ".ratchet/checks.yaml", yaml_s2);
+    write(&dir, ".ratchet/checks.yaml", &yaml_s2);
     let plan2 = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
     let s2 = ratchet_io::settings::hook_stamp(&plan2);
     assert_ne!(s1, s2);
@@ -4720,19 +4612,7 @@ checks:
 
     // Bug #8: approving `--write src/alias.txt` allows BOTH Write tool AND Bash `echo x > src/alias.txt`,
     // while NEVER allowing Read tool or Bash `cat src/alias.txt`.
-    let now = state::now_secs();
-    state::add_waiver(
-        &sd,
-        ratchet_core::types::Waiver {
-            rule_id: None,
-            subject: "src/alias.txt".into(),
-            tool_kind: "write".into(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 2,
-        },
-    )
-    .unwrap();
+    approve(&sd, None, "src/alias.txt", "write", 2);
     // Write waiver must NOT allow Read or Bash cat.
     assert!(deny_reason(&ratchet_hook::handle(
         HookEventName::PreToolUse,
@@ -4752,18 +4632,7 @@ checks:
 
     // Read waiver on `src/alias.txt` allows BOTH `Read src/alias.txt` AND `cat src/alias.txt`,
     // while NEVER allowing `echo x > src/alias.txt`.
-    state::add_waiver(
-        &sd,
-        ratchet_core::types::Waiver {
-            rule_id: None,
-            subject: "src/alias.txt".into(),
-            tool_kind: "read".into(),
-            created_at: now,
-            expires_at: now + 120,
-            remaining: 2,
-        },
-    )
-    .unwrap();
+    approve(&sd, None, "src/alias.txt", "read", 2);
     assert!(deny_reason(&bash(&dir, "s-sort", "echo x > src/alias.txt")).contains("no-write-env"));
     let read_tool_ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&read_call).unwrap(), None);
     assert!(system_message(&read_tool_ok).contains("allowed once via approval"), "{read_tool_ok:?}");
@@ -4778,18 +4647,7 @@ checks:
     let kinds: Vec<&str> = last.targets.iter().map(|t| t.tool_kind.as_str()).collect();
     assert!(kinds.contains(&"read") && kinds.contains(&"write"), "expected both read & write targets: {last:?}");
     for t in &last.targets {
-        state::add_waiver(
-            &sd,
-            ratchet_core::types::Waiver {
-                rule_id: t.rule_id.clone(),
-                subject: t.subject.clone(),
-                tool_kind: t.tool_kind.clone(),
-                created_at: now,
-                expires_at: now + 120,
-                remaining: 1,
-            },
-        )
-        .unwrap();
+        approve(&sd, t.rule_id.clone(), &t.subject, &t.tool_kind, 1);
     }
     let sed_ok = bash(&dir, "s-sed", "sed -i 's/a/b/' .env");
     assert!(system_message(&sed_ok).contains("allowed once via approval"), "{sed_ok:?}");
@@ -4848,6 +4706,18 @@ fn locked_personal_rule_override_notifies_once_per_session() {
     assert_eq!(bash(&dir, "s2", "pnpm i"), HookOutput::silent());
 }
 
+/// Takes the `PowerShell` groups out of the hooks file at `path`, as a version
+/// before 0.1.6 wrote it, and returns the new text.
+fn drop_powershell_groups(path: &Path) -> String {
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
+    }
+    let text = serde_json::to_string_pretty(&doc).unwrap();
+    std::fs::write(path, &text).unwrap();
+    text
+}
+
 /// The stamp covers the rules, not the binary: a hooks block written by an
 /// older version (here one from before the `PowerShell` matchers of 0.1.6)
 /// has the right stamp and is still not what this version writes. The first
@@ -4878,11 +4748,7 @@ fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
     let write_older_block = |binary: &Path| {
         ratchet_io::settings::sync_hooks_in(&dir, &plan, binary, &state).unwrap();
         assert!(matchers().iter().any(|m| m == "PowerShell"), "{:?}", matchers());
-        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
-        for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
-            groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
-        }
-        std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        drop_powershell_groups(&settings_file);
         assert!(!matchers().iter().any(|m| m == "PowerShell"));
         assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(), Some(expected.as_str()));
     };
@@ -4954,11 +4820,7 @@ fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
     let forced = plan.clone().with_forced_level(ratchet_core::types::Level::Enforce);
     let forced_stamp = ratchet_io::settings::hook_stamp(&forced);
     ratchet_io::settings::sync_for_sandbox(&dir, &forced, &binary, &state).unwrap();
-    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
-    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
-        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
-    }
-    std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    drop_powershell_groups(&settings_file);
     assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(), Some(forced_stamp.as_str()));
     leave_older_cache();
     state::update_overrides(&state, |o| o.force_level = Some(ratchet_core::types::Level::Enforce)).unwrap();
@@ -4983,12 +4845,7 @@ fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
     std::fs::remove_file(&settings_file).unwrap();
     ratchet_io::settings::sync_shared_in(&dir, &plan).unwrap();
     let shared_file = dir.join(".claude/settings.json");
-    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&shared_file).unwrap()).unwrap();
-    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
-        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
-    }
-    let shared_older = serde_json::to_string_pretty(&doc).unwrap();
-    std::fs::write(&shared_file, &shared_older).unwrap();
+    let shared_older = drop_powershell_groups(&shared_file);
     assert!(ratchet_io::settings::shared_differs(&dir, &plan).unwrap());
     leave_older_cache();
     assert_eq!(pre("s-shared"), HookOutput::silent());
@@ -5015,11 +4872,7 @@ fn updating_an_older_block_keeps_the_binary_path_it_names() {
     ratchet_io::settings::sync_hooks_in(&dir, &plan, &link, &state).unwrap();
     let current = std::fs::read_to_string(&settings_file).unwrap();
     assert!(current.contains(&*link.to_string_lossy()), "{current}");
-    let mut doc: Value = serde_json::from_str(&current).unwrap();
-    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
-        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
-    }
-    std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    drop_powershell_groups(&settings_file);
     ratchet_io::plan::warm_cache(&dir, &state).unwrap();
 
     let opts = ratchet_hook::Options { stamp: Some(expected), ..Default::default() };
@@ -5619,14 +5472,8 @@ fn a_finish_rule_with_max_blocks_ends_a_continued_turn_whatever_the_agent_edits(
 #[cfg(unix)]
 #[test]
 fn codex_capture_exit_records_the_exit_status_of_a_wrapped_test_run() {
-    let dir = repo("codex-capture", &ENFORCE);
-    let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, capture_exit: true }");
-    write(&dir, ".ratchet/checks.yaml", &yaml);
-    git(&dir, &["commit", "-qam", "capture_exit"]);
-    let codex_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() };
-    let start = serde_json::to_vec(&json!({ "session_id": "cx-cap", "cwd": dir })).unwrap();
-    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start, &codex_opts), HookOutput::silent());
-    std::thread::sleep(Duration::from_millis(60));
+    let dir = codex_repo("codex-capture", true, "cx-cap");
+    let codex_opts = codex_opts();
 
     // A fake `pnpm` that prints a passing summary and exits with `$PNPM_EXIT`.
     let bin = scratch("codex-capture-bin");

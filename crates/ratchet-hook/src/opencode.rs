@@ -136,13 +136,6 @@ impl HookTranslator for OpenCodeTranslator {
         Harness::OpenCode
     }
 
-    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
-        match event {
-            HookEventName::PreToolUse => allow_json("decision", "allow"),
-            _ => empty_json(),
-        }
-    }
-
     fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
         let meta = EventMeta {
             session_id: first_non_empty_str(payload, &["sessionID", "session_id", "sessionId"])
@@ -232,10 +225,8 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
 }
 
 /// Translates a Claude-shaped `HookOutput` into the JSON contract consumed by
-/// `.opencode/plugins/ratchet.ts` (always exit 0):
-/// - `tool.execute.before` Deny -> `{"decision":"deny","reason":"..."}`
-/// - `tool.execute.before` Warn -> `{"decision":"allow","systemMessage":"..."}`
-/// - `tool.execute.before` Allow -> `{"decision":"allow"}`
+/// `.opencode/plugins/ratchet.ts` (always exit 0; see the module's
+/// documentation).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
     match event {
         HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {

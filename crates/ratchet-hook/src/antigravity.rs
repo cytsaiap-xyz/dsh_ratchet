@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::translate::{
-    empty_json, extract_system_message, extract_write_path, json_output, non_empty_error,
+    empty_json, extract_system_message, first_non_empty_str, json_output, non_empty_error,
     non_empty_str, normalize_event_name, parse_claude_pre_tool_output, run_adapter_entry,
     translate_input_bytes, EventMeta, HookTranslator, NormalizedTool, PreToolDecision,
     TranslatedEvent, Translation,
@@ -223,10 +223,10 @@ fn normalize_agy_tool(name: &str, args: Value) -> Option<NormalizedTool> {
         return Some(NormalizedTool::bash(non_empty_str(&args, "CommandLine")?, None));
     }
     if FILE_TOOLS.contains(&name) {
-        return Some(NormalizedTool::write("Write", extract_write_path(&args, &WRITE_PATH_KEYS)?, Some(args)));
+        return Some(NormalizedTool::write("Write", first_non_empty_str(&args, &WRITE_PATH_KEYS)?, Some(args)));
     }
     if READ_FILE_TOOLS.contains(&name) || READ_TOOLS.contains(&name) {
-        return Some(NormalizedTool::read(extract_write_path(&args, &READ_PATH_KEYS)?));
+        return Some(NormalizedTool::read(first_non_empty_str(&args, &READ_PATH_KEYS)?));
     }
     (!name.is_empty()).then(|| NormalizedTool::other(name.to_owned(), args))
 }
@@ -396,23 +396,13 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{git, scratch};
+    use crate::testutil::committed;
 
     #[test]
     fn stop_blocks_again_on_execution_num_after_failing_test() {
-        let dir = scratch("agy");
+        let checks = "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}).\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n";
+        let dir = committed("agy", &[("src/a.ts", "export const a = 1;\n"), (".ratchet/checks.yaml", checks)]);
         let artifacts = dir.join("artifacts");
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]);
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
-            "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}).\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
-        )
-        .unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
 
         let opts = Options { harness: Harness::Antigravity, ..Options::default() };
         let start = json!({ "conversationId": "c1", "cwd": dir });

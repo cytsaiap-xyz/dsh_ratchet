@@ -193,7 +193,7 @@ fn fit(parts: &mut [String], budget: usize) {
 /// The `fix` line is omitted when the finding has no fix; the rule message
 /// then takes its place as `  why    <message>`.
 pub fn render_deny(finding: &Finding) -> String {
-    render_deny_with(finding, "")
+    render_action(finding, "", false, Some("wrong?"))
 }
 
 /// Longest `also` line of a deny (the other forbidden commands of the call).
@@ -213,13 +213,13 @@ const MAX_ALSO_COMMAND_BYTES: usize = 48;
 pub fn render_deny_all(findings: &[&Finding]) -> String {
     let Some((first, rest)) = findings.split_first() else { return String::new() };
     let also = format_also(rest);
-    render_deny_with(first, &also)
+    render_action(first, &also, false, Some("wrong?"))
 }
 
 /// The prompt reason for one `ask` finding on harnesses with native `ask`
 /// (Claude Code, Cursor), at most `DENY_MAX_BYTES`.
 pub fn render_ask(finding: &Finding) -> String {
-    render_ask_with(finding, "", false)
+    render_action(finding, "", true, None)
 }
 
 /// The prompt reason for all `ask` findings of one call on harnesses with
@@ -227,7 +227,7 @@ pub fn render_ask(finding: &Finding) -> String {
 pub fn render_ask_all(findings: &[&Finding]) -> String {
     let Some((first, rest)) = findings.split_first() else { return String::new() };
     let also = format_also(rest);
-    render_ask_with(first, &also, false)
+    render_action(first, &also, true, None)
 }
 
 /// The deny-fallback reason for `ask` findings on binary-only harnesses that
@@ -236,7 +236,7 @@ pub fn render_ask_all(findings: &[&Finding]) -> String {
 pub fn render_ask_fallback_all(findings: &[&Finding]) -> String {
     let Some((first, rest)) = findings.split_first() else { return String::new() };
     let also = format_also(rest);
-    render_ask_with(first, &also, true)
+    render_action(first, &also, true, Some("allow?"))
 }
 
 /// The deny reason of the human-only guard, at most `DENY_MAX_BYTES`: a
@@ -351,10 +351,12 @@ fn format_also(rest: &[&Finding]) -> String {
     also
 }
 
-fn render_ask_with(finding: &Finding, also: &str, include_approve_hint: bool) -> String {
+/// The reason of a deny, or of a prompt (`ask`). `hint` starts the line that
+/// says what the human can do; without it there is no such line.
+fn render_action(finding: &Finding, also: &str, ask: bool, hint: Option<&str>) -> String {
     let id = rule_id(&finding.rule_id);
     let reference = source_ref(&finding.source, finding.source_line);
-    let (prefix, observed) = action_prefix_and_subject(finding, true);
+    let (prefix, observed) = action_prefix_and_subject(finding, ask);
     let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
         Some(fix) => ("fix   ", fix),
         None => ("why   ", sanitize(&finding.message)),
@@ -384,60 +386,13 @@ fn render_ask_with(finding: &Finding, also: &str, include_approve_hint: bool) ->
             out.push_str("\n  also   ");
             out.push_str(also);
         }
-        if include_approve_hint {
-            out.push_str("\n  allow? tell the user; they can run `ratchet approve` once or `ratchet wrong ");
+        if let Some(hint) = hint {
+            out.push_str("\n  ");
+            out.push_str(hint);
+            out.push_str(" tell the user; they can run `ratchet approve` once or `ratchet wrong ");
             out.push_str(&id);
             out.push_str("`. Do not run it yourself.");
         }
-        out
-    };
-
-    let full = build(&parts);
-    if full.len() <= DENY_MAX_BYTES {
-        return full;
-    }
-    let variable: usize = parts.iter().map(String::len).sum();
-    let fixed = full.len() - variable;
-    fit(&mut parts, DENY_MAX_BYTES.saturating_sub(fixed));
-    truncate_bytes(&build(&parts), DENY_MAX_BYTES)
-}
-
-fn render_deny_with(finding: &Finding, also: &str) -> String {
-    let id = rule_id(&finding.rule_id);
-    let reference = source_ref(&finding.source, finding.source_line);
-    let (prefix, observed) = action_prefix_and_subject(finding, false);
-    let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
-        Some(fix) => ("fix   ", fix),
-        None => ("why   ", sanitize(&finding.message)),
-    };
-    let mut parts = [observed, sanitize(&finding.quote), third];
-
-    let build = |parts: &[String; 3]| {
-        let mut out = String::with_capacity(DENY_MAX_BYTES);
-        out.push_str(prefix);
-        out.push_str(&parts[0]);
-        out.push_str("`\n  rule   ");
-        out.push_str(&id);
-        out.push_str(" — ");
-        out.push_str(&reference);
-        if !parts[1].is_empty() {
-            out.push_str(" \"");
-            out.push_str(&parts[1]);
-            out.push('"');
-        }
-        if !parts[2].is_empty() {
-            out.push_str("\n  ");
-            out.push_str(label);
-            out.push(' ');
-            out.push_str(&parts[2]);
-        }
-        if !also.is_empty() {
-            out.push_str("\n  also   ");
-            out.push_str(also);
-        }
-        out.push_str("\n  wrong? tell the user; they can run `ratchet approve` once or `ratchet wrong ");
-        out.push_str(&id);
-        out.push_str("`. Do not run it yourself.");
         out
     };
 
