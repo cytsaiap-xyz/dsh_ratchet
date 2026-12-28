@@ -4,6 +4,9 @@
 //! ```json
 //! {
 //!   "hooks": {
+//!     "pre_user_prompt": [
+//!       { "command": "'/abs/ratchet' hook pre_user_prompt --harness windsurf --stamp 0123456789abcdef" }
+//!     ],
 //!     "pre_run_command": [
 //!       { "command": "'/abs/ratchet' hook pre_run_command --harness windsurf --stamp 0123456789abcdef",
 //!         "show_output": true }
@@ -23,7 +26,8 @@
 //! Preserves existing user keys and hooks in `.windsurf/hooks.json`, writes
 //! atomically, and backs up original bytes for byte-identical restoration.
 //! Windsurf enforces pre/post tool calls (blocking via exit code 2); there is
-//! no synchronous stop-blocking hook.
+//! no synchronous stop-blocking hook, and no event for the start of a session:
+//! the first prompt stands in for it.
 
 use std::path::{Path, PathBuf};
 
@@ -135,6 +139,13 @@ fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str) -> Vec<(&'static 
 
     let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
     let mut out = Vec::new();
+    // Test runs are held against the session's changes, which are told from
+    // where it started. Windsurf shows no output of this event.
+    if has(HookEventName::PostToolUse, &["Bash"]) {
+        let mut prompt = item("pre_user_prompt");
+        prompt.as_object_mut().map(|entry| entry.shift_remove("show_output"));
+        out.push(("pre_user_prompt", prompt));
+    }
     if has(HookEventName::PreToolUse, &["Bash"]) {
         out.push(("pre_run_command", item("pre_run_command")));
     }
@@ -286,13 +297,16 @@ mod tests {
     fn block_shape_and_stamp_extraction() {
         let p = plan(&[ACTION, WRITE, FRESH]);
         let (doc, count) = apply_hooks_block(&json!({}), &p, "/abs/ratchet", "0123456789abcdef");
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
         let cmd = |ev: &str| format!("{bin} hook {ev} --harness windsurf --stamp 0123456789abcdef");
         assert_eq!(
             doc,
             json!({
                 "hooks": {
+                    "pre_user_prompt": [
+                        { "command": cmd("pre_user_prompt") }
+                    ],
                     "pre_run_command": [
                         { "command": cmd("pre_run_command"), "show_output": true }
                     ],
@@ -309,6 +323,14 @@ mod tests {
         assert_eq!(find_binaries(&doc), vec!["/abs/ratchet".to_owned()]);
     }
 
+    /// The start of a session is asked for only where test runs are recorded.
+    #[test]
+    fn the_first_prompt_is_hooked_for_finish_rules_only() {
+        let (doc, count) = apply_hooks_block(&json!({}), &plan(&[ACTION, WRITE]), "/abs/ratchet", "0123456789abcdef");
+        assert_eq!(count, 2);
+        assert!(doc["hooks"].get("pre_user_prompt").is_none());
+    }
+
     #[test]
     fn preserves_user_hooks_and_cleans_up_dir() {
         let state = temp_dir("windsurf-state");
@@ -318,7 +340,7 @@ mod tests {
         write(&root, HOOKS_PATH, original);
 
         let r = sync_in(&root, &p, Path::new("/abs/ratchet"), &state).unwrap();
-        assert!(r.changed && r.handlers == 3);
+        assert!(r.changed && r.handlers == 4);
         assert!(remove_in(&root, &state).unwrap());
         assert_eq!(std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap(), original);
 

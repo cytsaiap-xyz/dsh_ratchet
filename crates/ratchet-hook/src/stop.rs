@@ -442,6 +442,9 @@ pub(crate) fn gated_findings(
     }
 }
 
+/// What was not checked, and why.
+type LeftOut = (&'static str, String);
+
 /// The findings of the artifact rules in `judged`, commands aside, and why
 /// they are not final, if they are not. `judged` is `changes`, or the files of
 /// the session among them.
@@ -457,7 +460,7 @@ fn artifact_findings(
     judged: &ChangeSet,
     want_lines: git::WantLines<'_>,
     asked_before: bool,
-) -> anyhow::Result<(Vec<Finding>, Option<String>)> {
+) -> anyhow::Result<(Vec<Finding>, Option<LeftOut>)> {
     let mut found = artifact::evaluate_artifacts(ctx.plan, judged);
     let added = |path: &str| judged.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
     let may_be_old = |f: &Finding| changes.untold_moves > 0 && f.line.is_some() && f.path.as_deref().is_some_and(added);
@@ -465,21 +468,22 @@ fn artifact_findings(
         return Ok((found, None));
     }
     let mut told = changes.clone();
-    let deadline = if asked_before { ctx.deadline } else { crate::runtime::fetch_deadline(ctx) };
-    match answered(git::tell_lines(ctx.root, &mut told, want_lines, deadline)) {
+    let deadline = if asked_before { crate::runtime::short_deadline(ctx) } else { ctx.deadline };
+    match git::tell_lines(ctx.root, &mut told, want_lines, deadline) {
         Ok(()) => {
             if judged.files.len() < changes.files.len() {
                 told.files.retain(|f| !f.pre_session);
             }
             Ok((artifact::evaluate_artifacts(ctx.plan, &told), None))
         }
-        Err(e) if ctx.plan.has_fail_closed() => Err(e),
+        Err(e) if ctx.plan.has_fail_closed() => answered(Err(e)),
         Err(e) => {
             for f in found.iter_mut().filter(|f| may_be_old(f)) {
                 f.level = f.level.min(Level::Warn);
                 f.heuristic = true;
             }
-            Ok((found, Some(format!("{e:#}"))))
+            let what = if git::is_too_large(&e) { "lines of a very large change" } else { "lines of files that git could not fetch" };
+            Ok((found, Some((what, format!("{e:#}")))))
         }
     }
 }
@@ -605,9 +609,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         let asked_before = session.warned.contains("deferral-logged:lines-to-fetch");
         let (found, open) = artifact_findings(ctx, &changes, artifact_changes, &want_lines, asked_before)?;
         findings.extend(found);
-        if let Some(reason) = open {
+        if let Some((what, reason)) = open {
             is_final = false;
-            let what = "lines of files that git could not fetch";
             defer_once(ctx, session_id, &session, "lines-to-fetch", what, &reason, ci_checks, &mut notices);
         }
         let (failed, skipped) = evaluate_artifact_commands(ctx, session_id, artifact_changes, &shown);

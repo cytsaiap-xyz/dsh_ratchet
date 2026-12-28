@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 
 use crate::action;
-use crate::artifact::ScopeMatcher;
+use crate::artifact::{moved_from, ScopeMatcher};
 use crate::render::{render_template, sanitize};
 use crate::testoutput::{printed_status, recognise, Capture, OutputVerdict};
 use crate::types::{
@@ -686,25 +686,59 @@ fn redefines(line: &str, prog: &str) -> bool {
     })
 }
 
-fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
-    let mut sorted: Vec<&FileChange> = files.collect();
-    if sorted.is_empty() {
+/// One path of a change inside a scope. A file that was moved is two: the one
+/// it has now, and the one it had, which is a deleted file there.
+struct Covered<'a> {
+    path: &'a str,
+    file: &'a FileChange,
+    /// Nothing is at `path` any more.
+    gone: bool,
+    /// The message names the file by its other path.
+    named_already: bool,
+}
+
+/// The paths of `changes` inside `scope`.
+fn covered<'a>(changes: &'a ChangeSet, scope: &ScopeMatcher) -> Vec<Covered<'a>> {
+    let mut out = Vec::new();
+    for file in &changes.files {
+        let is_here = scope.matches(&file.path);
+        if is_here {
+            out.push(Covered { path: &file.path, file, gone: file.status == FileStatus::Deleted, named_already: false });
+        }
+        if let Some(old) = moved_from(file).filter(|old| scope.matches(old)) {
+            out.push(Covered { path: old, file, gone: true, named_already: is_here });
+        }
+    }
+    out
+}
+
+/// See `scope_digest`.
+fn digest_of(files: &[Covered<'_>]) -> String {
+    if files.is_empty() {
         return String::new();
     }
-    sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.change_hash.cmp(&b.change_hash)));
+    // A deleted file has no content: it hashes the same whether git tells it
+    // as deleted or, once the new file is staged, as moved.
+    fn hash<'a>(c: &Covered<'a>) -> &'a str {
+        if c.gone { "" } else { &c.file.change_hash }
+    }
+    let mut sorted: Vec<&Covered<'_>> = files.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.path.cmp(b.path).then_with(|| hash(a).cmp(hash(b))));
     let mut hasher = Sha256::new();
-    for file in sorted {
-        hasher.update(file.path.as_bytes());
+    for c in sorted {
+        hasher.update(c.path.as_bytes());
         hasher.update([0]);
-        // An untracked file and the same file once added hash alike, so
-        // staging or committing after a passing test run keeps the evidence.
-        let status = match file.status {
-            FileStatus::Untracked => FileStatus::Added,
+        // An untracked file and the same file once added hash alike, also when
+        // git then tells it as moved, so staging or committing after a passing
+        // test run keeps the evidence.
+        let status = match c.file.status {
+            _ if c.gone => FileStatus::Deleted,
+            FileStatus::Untracked | FileStatus::Renamed => FileStatus::Added,
             other => other,
         };
         hasher.update(status.as_str().as_bytes());
         hasher.update([0]);
-        hasher.update(file.change_hash.as_bytes());
+        hasher.update(hash(c).as_bytes());
         hasher.update(b"\n");
     }
     let mut out = String::with_capacity(64);
@@ -715,12 +749,12 @@ fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
 }
 
 /// Content digest of the changes inside the given globs: lowercase hex
-/// SHA-256 over, for each in-scope file in path order, its path, status and
-/// `change_hash`. Empty `include` means every file. Returns the empty string
-/// when no changed file is in scope.
+/// SHA-256 over, for each in-scope path in order, the path, its status and
+/// the `change_hash`. A moved file counts at both of its paths, as deleted at
+/// the old one; a deleted file has no hash. Empty `include` means every file.
+/// Returns the empty string when no changed file is in scope.
 pub fn scope_digest(changes: &ChangeSet, include: &[String], exclude: &[String]) -> String {
-    let scope = ScopeMatcher::new(include, exclude);
-    digest_of(changes.files.iter().filter(|f| scope.matches(&f.path)))
+    digest_of(&covered(changes, &ScopeMatcher::new(include, exclude)))
 }
 
 /// Builds the evidence record for a finished Bash call, or `None` when the
@@ -893,10 +927,10 @@ fn evidence_inner(
 }
 
 /// Up to 3 paths, the session's own files first, then `and N more`.
-fn stale_files(in_scope: &[&FileChange]) -> String {
-    let mut ordered: Vec<&FileChange> = in_scope.to_vec();
-    ordered.sort_unstable_by(|a, b| (a.pre_session, &a.path).cmp(&(b.pre_session, &b.path)));
-    let mut names: Vec<String> = ordered.iter().take(3).map(|f| f.path.clone()).collect();
+fn stale_files(in_scope: &[Covered<'_>]) -> String {
+    let mut ordered: Vec<&Covered<'_>> = in_scope.iter().filter(|c| !c.named_already).collect();
+    ordered.sort_unstable_by_key(|c| (c.file.pre_session, c.path));
+    let mut names: Vec<String> = ordered.iter().take(3).map(|c| c.path.to_owned()).collect();
     if ordered.len() > names.len() {
         names.push(format!("and {} more", ordered.len() - names.len()));
     }
@@ -922,12 +956,11 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
 /// The finding of one freshness rule, or `None` when it holds.
 fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) -> Option<Finding> {
     let spec = rule.freshness()?;
-    let scope = ScopeMatcher::new(&spec.changed, &[]);
-    let in_scope: Vec<&FileChange> = changes.files.iter().filter(|f| scope.matches(&f.path)).collect();
-    if in_scope.is_empty() || in_scope.iter().all(|f| f.pre_session) {
+    let in_scope = covered(changes, &ScopeMatcher::new(&spec.changed, &[]));
+    if in_scope.is_empty() || in_scope.iter().all(|c| c.file.pre_session) {
         return None;
     }
-    let digest = digest_of(in_scope.iter().copied());
+    let digest = digest_of(&in_scope);
     let current = |e: &&TestEvidence| e.digests.get(&rule.id) == Some(&digest);
     if evidence.iter().filter(current).any(|e| e.proves(spec.accept_scoped)) {
         return None;
@@ -969,7 +1002,7 @@ fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) ->
             vars.insert("stale_files", files.clone());
             vars.insert("command", family);
             if let Some(first) = in_scope.first() {
-                vars.insert("file", first.path.clone());
+                vars.insert("file", first.path.to_owned());
             }
             (
                 render_template(&rule.message, &vars),
@@ -1179,7 +1212,7 @@ pub fn trace_fails(
 /// The evidence handlers the hooks block needs: when the plan has any
 /// supported freshness rule with a command family, one unfiltered
 /// `PostToolUse` and one unfiltered `PostToolUseFailure` handler with
-/// `matcher: "Bash"`, `if_filter: None`, `timeout_secs` 2, `is_async` false.
+/// `matcher: "Bash"`, `if_filter: None`, `timeout_secs` 5, `is_async` false.
 /// Unfiltered so compound, env-prefixed, `cd &&`, and wrapper-launched test
 /// runs always record evidence (`record_evidence` fast-paths without
 /// spawning `git` when no test family matches).
@@ -1199,7 +1232,7 @@ pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             matcher: Some(String::from("Bash")),
             if_filter: None,
             is_async: false,
-            timeout_secs: 2,
+            timeout_secs: 5,
         });
     }
     out
@@ -1598,6 +1631,34 @@ mod tests {
         assert_eq!(evidence_for(&p, &lex("pnpm build"), true, &before, 4), None);
     }
 
+    /// A moved file is a change at both of its paths. At the old one it is a
+    /// deleted file, whatever git says of the new one.
+    #[test]
+    fn a_moved_file_is_a_change_where_it_was() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let moved = |to: &str| {
+            let mut f = file(to, "patch of a move");
+            f.status = FileStatus::Renamed;
+            f.old_path = Some("services/api/src/a.ts".into());
+            f
+        };
+        let mut gone = file("services/api/src/a.ts", "patch of a deleted file");
+        gone.status = FileStatus::Deleted;
+        let out = changes(vec![moved("web/a.ts")]);
+        let found = evaluate_freshness(&p, &out, &[]);
+        assert!(found[0].message.contains("(services/api/src/a.ts)"), "{}", found[0].message);
+
+        let as_deleted = changes(vec![gone, file("web/a.ts", "content")]);
+        let pass = evidence_for(&p, &lex("pnpm test"), true, &as_deleted, 1).unwrap();
+        assert!(evaluate_freshness(&p, &out, &[pass]).is_empty());
+
+        // Within the scope it is named once.
+        let within = changes(vec![moved("services/api/src/b.ts")]);
+        let found = evaluate_freshness(&p, &within, &[]);
+        assert!(found[0].message.contains("(services/api/src/b.ts)"), "{}", found[0].message);
+        assert_ne!(scope_digest(&within, &[], &[]), scope_digest(&changes(vec![file("services/api/src/b.ts", "patch of a move")]), &[], &[]));
+    }
+
     #[test]
     fn scoped_run_has_its_own_message() {
         let strict = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
@@ -1939,7 +2000,7 @@ mod tests {
                 (HookEventName::PostToolUseFailure, None),
             ]
         );
-        assert!(handlers.iter().all(|h| h.matcher.as_deref() == Some("Bash") && !h.is_async && h.timeout_secs == 2));
+        assert!(handlers.iter().all(|h| h.matcher.as_deref() == Some("Bash") && !h.is_async && h.timeout_secs == 5));
         assert!(evidence_handlers(&Plan::default()).is_empty());
     }
 
