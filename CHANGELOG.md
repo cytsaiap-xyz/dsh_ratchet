@@ -4,16 +4,22 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-Finish rules hold in more of the cases where they used to be skipped.
+## [0.8.3] - 2026-12-28
+
+Finish rules hold in more of the cases where they used to be skipped, and the GitHub check no longer downloads the whole history of a large repository.
 
 ### Upgrading
 - Hooks are brought up to date by themselves at the first call after the upgrade. Start a new session for the longer time limits to apply. A team's committed `--shared` hooks are rewritten by `ratchet sync --shared`.
 - A session that is open during the upgrade may be asked for one more test run, if it moved or deleted files.
 - **A `command:` rule with a `timeout:` over 10 seconds now gets it at the finish**, up to 60 seconds. It used to be cut to 10 there. If yours is meant for CI only and is slow, expect the agent to wait for it.
+- **For the faster GitHub check**, run `ratchet ci init --force` and commit the workflow. The one you have keeps working as it is. Changes you made to it yourself are overwritten, so look at the diff.
+
+### Performance
+- **The workflow of `ratchet ci init` checks a pull request without the whole history.** It checks out two levels of commits, and the new step `ratchet ci fetch` adds what the check needs. In a repository of 83,000 commits, checkout to finished check took 4 to 8 seconds and 15 MB, where it was 42 seconds and 322 MB (simulated 40 MB/s line). The report is the same. Where the base branch was rewritten, or a rule runs a command, the whole history is still fetched. Small repositories take a fraction of a second longer.
 
 ### Fixed
 - **A file moved to another folder counts as a change in the folder it left.** A finish rule or a `command:` rule about that folder asks for its tests, or runs its check, as for a deleted file. A test run still counts after the move is staged or committed.
-- **Very large changes and a slow `git` no longer skip finish rules.** The hooks wait up to 4 seconds for `git`, where they gave up after half a second or a second, and a change of more than 64 MiB is told file by file.
+- **Very large changes and a slow `git` no longer skip finish rules.** The hooks wait up to 4 seconds for `git`, where they gave up after half a second or a second, and a change of more than 64 MiB is read in parts.
 - **Slow `command:` rules are waited for.** The time a harness gives the finish check is worked out from the rules, where it was 15 seconds for all of them together.
 - **Windsurf: a session starts at its first prompt.** It used to start at the agent's first command, and edits before that were taken for older work.
 - **`ratchet lint` names the same file every time** when several of the files it was given cannot be read: the first one in order. It used to be whichever was read first.

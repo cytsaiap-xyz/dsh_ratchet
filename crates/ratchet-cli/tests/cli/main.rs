@@ -15,6 +15,8 @@ mod block_rules;
 mod changed_lines;
 #[cfg(unix)]
 mod check_script;
+#[cfg(unix)]
+mod ci_fetch;
 mod evals;
 mod event_log;
 #[cfg(unix)]
