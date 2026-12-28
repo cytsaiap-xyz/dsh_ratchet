@@ -744,6 +744,20 @@ struct Shape {
     tests: Fixtures,
 }
 
+/// The value of a yes/no key, `false` when absent; `expected` is how the error
+/// names the two words.
+fn yes_no(file: &str, block: &Block, key: &str, expected: &str, errors: &mut Vec<Diagnostic>) -> bool {
+    let Some(entry) = block.first(key) else { return false };
+    match entry.value.as_str() {
+        "yes" | "true" => true,
+        "no" | "false" => false,
+        other => {
+            errors.push(e001(file, entry.value_pos, format!("`{key}` must be {expected}, found `{}`", clip(other, 40))));
+            false
+        }
+    }
+}
+
 fn examples_of(block: &Block) -> Vec<Example> {
     block
         .entries
@@ -986,19 +1000,8 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     if changed.is_empty() {
         changed.push(String::from("**"));
     }
-    let yes_no = |key: &str, errors: &mut Vec<Diagnostic>| match block.first(key) {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "yes" | "true" => true,
-            "no" | "false" => false,
-            other => {
-                errors.push(e001(file, entry.value_pos, format!("`{key}` must be `yes` or `no`, found `{}`", clip(other, 40))));
-                false
-            }
-        },
-    };
-    let accept_scoped = yes_no("scoped", errors);
-    let capture_exit = yes_no("capture_exit", errors);
+    let accept_scoped = yes_no(file, block, "scoped", "`yes` or `no`", errors);
+    let capture_exit = yes_no(file, block, "capture_exit", "`yes` or `no`", errors);
     let max_blocks = match block.first("max_blocks") {
         None => None,
         Some(entry) => match entry.value.parse::<u8>() {
@@ -1145,36 +1148,8 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
             }
         },
     };
-    let fail_closed = match block.first("fail_closed") {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "true" | "yes" => true,
-            "false" | "no" => false,
-            other => {
-                errors.push(e001(
-                    path,
-                    entry.value_pos,
-                    format!("`fail_closed` must be `true` or `false`, found `{}`", clip(other, 40)),
-                ));
-                false
-            }
-        },
-    };
-    let locked = match block.first("locked") {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "true" | "yes" => true,
-            "false" | "no" => false,
-            other => {
-                errors.push(e001(
-                    path,
-                    entry.value_pos,
-                    format!("`locked` must be `true` or `false`, found `{}`", clip(other, 40)),
-                ));
-                false
-            }
-        },
-    };
+    let fail_closed = yes_no(path, block, "fail_closed", "`true` or `false`", &mut errors);
+    let locked = yes_no(path, block, "locked", "`true` or `false`", &mut errors);
     let examples = examples_of(block);
 
     let shape = match when {
