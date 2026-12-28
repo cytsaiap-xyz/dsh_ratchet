@@ -30,7 +30,7 @@ use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 
 use crate::detect::Toolchain;
 
-pub use packs::{build_starter_pack, list_starter_packs};
+pub use packs::{build_starter_pack, STARTER_PACKS};
 use templates::Builder;
 
 /// A normative sentence that produced no check, with the reason.
@@ -400,7 +400,7 @@ mod tests {
     fn assert_examples_hold(rule: &Rule, text: &str) {
         let outcome = crate::commands::run_fixtures(rule);
         assert!(
-            matches!(&outcome, crate::commands::FixtureOutcome::Ran { failures, .. } if failures.is_empty()),
+            matches!(&outcome, crate::commands::FixtureOutcome::Ran { total, failures } if *total >= 2 && failures.is_empty()),
             "{text}: {} {outcome:?}",
             rule.id
         );
@@ -635,6 +635,28 @@ mod tests {
         }
     }
 
+    fn bare(language: Language) -> Toolchain {
+        Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language, migration_dirs: vec![] }
+    }
+
+    fn rust() -> Toolchain {
+        Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            ..bare(Language::Rust)
+        }
+    }
+
+    fn py() -> Toolchain {
+        Toolchain {
+            package_manager: Some("uv".into()),
+            lockfile: Some("uv.lock".into()),
+            test_command: Some("uv run pytest".into()),
+            ..bare(Language::Python)
+        }
+    }
+
     fn skill() -> Vec<Sentence> {
         [
             "Always use pnpm.",
@@ -714,7 +736,7 @@ mod tests {
 
     #[test]
     fn missing_toolchain_leaves_sentences_as_prose_with_a_reason() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        let tc = bare(Language::Unknown);
         let p = propose(&[sentence(1, "Never run npm."), sentence(2, "Tests must pass before you finish.")], &tc);
         assert!(p.proposals.is_empty());
         assert!(p.left_as_prose[0].reason.contains("lockfile"));
@@ -723,7 +745,7 @@ mod tests {
 
     #[test]
     fn package_manager_can_come_from_the_sentence() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Node, migration_dirs: vec![] };
+        let tc = bare(Language::Node);
         let p = propose(&[sentence(1, "Always use yarn, never npm.")], &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
         assert_eq!(ids, ["yarn-only"]);
@@ -805,14 +827,7 @@ mod tests {
         assert!(p.proposals.is_empty(), "got: {:?}", p.proposals);
 
         // Language::Unknown must not fall back to JS/TS patterns.
-        let unknown = Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: None,
-            test_runner: None,
-            language: Language::Unknown,
-            migration_dirs: vec![],
-        };
+        let unknown = bare(Language::Unknown);
         let p = propose(
             &[
                 sentence(1, "Never skip tests."),
@@ -849,32 +864,21 @@ mod tests {
         let r = &p.proposals[0].rule;
         assert_eq!(r.id, "no-json-parse");
         assert_eq!(r.kind, Kind::Artifact);
-        match crate::commands::run_fixtures(r) {
-            crate::commands::FixtureOutcome::Ran { total, failures } => {
-                assert!(total >= 2 && failures.is_empty(), "failures: {failures:?}");
-            }
-            other => panic!("expected Ran, got {other:?}"),
-        }
+        assert_examples_hold(r, "no-json-parse");
     }
 
     #[test]
     fn all_starter_packs_have_passing_fixtures() {
-        let packs = list_starter_packs();
+        let packs = STARTER_PACKS;
         assert_eq!(packs.len(), 9);
         let tc = pnpm();
-        for pack in &packs {
+        for pack in packs {
             let rules = build_starter_pack(pack.id, &tc).unwrap_or_else(|| panic!("pack {} missing", pack.id));
             assert!(!rules.is_empty(), "pack {} should produce rules", pack.id);
             for rule in &rules {
                 assert_eq!(rule.level, Level::Shadow, "{}/{}", pack.id, rule.id);
                 assert!(rule.tests.has_both_polarities(), "{}/{} missing fixture polarity", pack.id, rule.id);
-                match crate::commands::run_fixtures(rule) {
-                    crate::commands::FixtureOutcome::Ran { total, failures } => {
-                        assert!(total >= 2, "{}/{} too few fixtures", pack.id, rule.id);
-                        assert!(failures.is_empty(), "{}/{} fixture failures: {failures:?}", pack.id, rule.id);
-                    }
-                    other => panic!("{}/{} unexpected fixture outcome: {other:?}", pack.id, rule.id),
-                }
+                assert_examples_hold(rule, pack.id);
             }
         }
         assert!(build_starter_pack("nonexistent-pack", &tc).is_none());
@@ -1170,14 +1174,7 @@ mod tests {
         assert!(sup.rule.scope.exclude.iter().any(|e| e == "**/dist/**"));
 
         // 7. no-skipped-tests Python: unconditional skip only (skipif must NOT match).
-        let py = Toolchain {
-            package_manager: Some("uv".into()),
-            lockfile: Some("uv.lock".into()),
-            test_command: Some("uv run pytest".into()),
-            test_runner: None,
-            language: Language::Python,
-            migration_dirs: vec![],
-        };
+        let py = py();
         let p = propose(&[sentence(1, "Never skip tests.")], &py);
         let skip_rule = p.proposals.iter().find(|prop| prop.rule.id == "no-skipped-tests").expect("py no-skipped-tests");
         if let RuleSpec::Artifact(ArtifactCheck::Line(line)) = &skip_rule.rule.spec {
@@ -1258,34 +1255,15 @@ mod tests {
         );
         // Every proposed rule's fixtures must pass.
         for prop in &p.proposals {
-            match crate::commands::run_fixtures(&prop.rule) {
-                crate::commands::FixtureOutcome::Ran { total, failures } => {
-                    assert!(total >= 2 && failures.is_empty(), "{}: {failures:?}", prop.rule.id);
-                }
-                other => panic!("{}: {other:?}", prop.rule.id),
-            }
+            assert_examples_hold(&prop.rule, &prop.rule.id);
         }
     }
 
     #[test]
     fn round2_accuracy_and_no_release_builds() {
         let tc = pnpm();
-        let rust_tc = Toolchain {
-            package_manager: Some("cargo".into()),
-            lockfile: Some("Cargo.lock".into()),
-            test_command: Some("cargo test".into()),
-            test_runner: None,
-            language: Language::Rust,
-            migration_dirs: vec![],
-        };
-        let py_tc = Toolchain {
-            package_manager: Some("uv".into()),
-            lockfile: Some("uv.lock".into()),
-            test_command: Some("uv run pytest".into()),
-            test_runner: None,
-            language: Language::Python,
-            migration_dirs: vec![],
-        };
+        let rust_tc = rust();
+        let py_tc = py();
 
         // 1. no-release-builds template (fixture-verified + Rust-scoped).
         for text in [
@@ -1380,14 +1358,7 @@ mod tests {
         // 5. `uv-only` / `bun-only` recall for core dependency subcommands.
         let p = propose(&[sentence(1, "Always use `uv add` and `uv remove` to manage dependencies.")], &py_tc);
         assert!(p.proposals.iter().any(|prop| prop.rule.id == "uv-only"), "{:?}", p.proposals);
-        let bun_tc = Toolchain {
-            package_manager: Some("bun".into()),
-            lockfile: Some("bun.lock".into()),
-            test_command: Some("bun test".into()),
-            test_runner: None,
-            language: Language::Node,
-            migration_dirs: vec![],
-        };
+        let bun_tc = Toolchain { package_manager: Some("bun".into()), lockfile: Some("bun.lock".into()), test_command: Some("bun test".into()), ..bare(Language::Node) };
         let p = propose(&[sentence(1, "Always use `bun add` to install packages.")], &bun_tc);
         assert!(p.proposals.iter().any(|prop| prop.rule.id == "bun-only"), "{:?}", p.proposals);
     }
@@ -1443,64 +1414,14 @@ mod tests {
         // 1. All 8 curated starter packs across representative toolchains.
         let toolchains = [
             ("node-pnpm", pnpm()),
-            (
-                "py-uv",
-                Toolchain {
-                    package_manager: Some("uv".into()),
-                    lockfile: Some("uv.lock".into()),
-                    test_command: Some("uv run pytest".into()),
-                    test_runner: None,
-                    language: Language::Python,
-                    migration_dirs: vec![],
-                },
-            ),
-            (
-                "py-poetry",
-                Toolchain {
-                    package_manager: Some("poetry".into()),
-                    lockfile: Some("poetry.lock".into()),
-                    test_command: Some("poetry run pytest".into()),
-                    test_runner: None,
-                    language: Language::Python,
-                    migration_dirs: vec![],
-                },
-            ),
-            (
-                "rust-cargo",
-                Toolchain {
-                    package_manager: Some("cargo".into()),
-                    lockfile: Some("Cargo.lock".into()),
-                    test_command: Some("cargo test".into()),
-                    test_runner: None,
-                    language: Language::Rust,
-                    migration_dirs: vec![],
-                },
-            ),
-            (
-                "go",
-                Toolchain {
-                    package_manager: None,
-                    lockfile: None,
-                    test_command: Some("go test ./...".into()),
-                    test_runner: None,
-                    language: Language::Go,
-                    migration_dirs: vec![],
-                },
-            ),
-            (
-                "java",
-                Toolchain {
-                    package_manager: None,
-                    lockfile: None,
-                    test_command: Some("mvn test".into()),
-                    test_runner: None,
-                    language: Language::Java,
-                    migration_dirs: vec![],
-                },
-            ),
+            ("py-uv", py()),
+            ("py-poetry", Toolchain { package_manager: Some("poetry".into()), lockfile: Some("poetry.lock".into()), test_command: Some("poetry run pytest".into()), ..bare(Language::Python) }),
+            ("rust-cargo", rust()),
+            ("go", Toolchain { test_command: Some("go test ./...".into()), ..bare(Language::Go) }),
+            ("java", Toolchain { test_command: Some("mvn test".into()), ..bare(Language::Java) }),
         ];
         for (tc_name, tc) in &toolchains {
-            for pack in list_starter_packs() {
+            for pack in STARTER_PACKS {
                 let rules = build_starter_pack(pack.id, tc).unwrap();
                 for rule in &rules {
                     assert_actionable_fix(rule, &format!("{tc_name}/pack:{}", pack.id));
@@ -1517,14 +1438,7 @@ mod tests {
             ("uv", "uv.lock"),
             ("poetry", "poetry.lock"),
         ] {
-            let tc = Toolchain {
-                package_manager: Some(pm.into()),
-                lockfile: Some(lock.into()),
-                test_command: None,
-                test_runner: None,
-                language: if matches!(pm, "uv" | "poetry") { Language::Python } else { Language::Node },
-                migration_dirs: vec![],
-            };
+            let tc = Toolchain { package_manager: Some(pm.into()), lockfile: Some(lock.into()), ..bare(if matches!(pm, "uv" | "poetry") { Language::Python } else { Language::Node }) };
             let p = propose(&[sentence(1, &format!("Always use {pm}."))], &tc);
             assert!(!p.proposals.is_empty(), "expected proposal for {pm}");
             for prop in &p.proposals {
@@ -1551,14 +1465,7 @@ mod tests {
             date_now.rule.fix
         );
 
-        let rust_tc = Toolchain {
-            package_manager: Some("cargo".into()),
-            lockfile: Some("Cargo.lock".into()),
-            test_command: Some("cargo test".into()),
-            test_runner: None,
-            language: Language::Rust,
-            migration_dirs: vec![],
-        };
+        let rust_tc = rust();
         let rust_p = propose(
             &[
                 sentence(1, "Never run `cargo build --release`."),
@@ -1610,14 +1517,7 @@ mod tests {
         };
 
         // Rust (`rust-hygiene` starter pack and prose proposal)
-        let rust_tc = Toolchain {
-            package_manager: Some("cargo".into()),
-            lockfile: Some("Cargo.lock".into()),
-            test_command: Some("cargo test".into()),
-            test_runner: None,
-            language: Language::Rust,
-            migration_dirs: vec![],
-        };
+        let rust_tc = rust();
         let rust_pack = build_starter_pack("rust-hygiene", &rust_tc).unwrap();
         let rust_rule = rust_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
         assert_line_rule(
@@ -1670,14 +1570,7 @@ mod tests {
         );
 
         // Python (`py-hygiene`)
-        let py_tc = Toolchain {
-            package_manager: Some("uv".into()),
-            lockfile: Some("uv.lock".into()),
-            test_command: Some("uv run pytest".into()),
-            test_runner: None,
-            language: Language::Python,
-            migration_dirs: vec![],
-        };
+        let py_tc = py();
         let py_pack = build_starter_pack("py-hygiene", &py_tc).unwrap();
         let py_rule = py_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
         assert_line_rule(
@@ -1699,14 +1592,7 @@ mod tests {
         );
 
         // Go (`go-hygiene`)
-        let go_tc = Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: Some("go test ./...".into()),
-            test_runner: None,
-            language: Language::Go,
-            migration_dirs: vec![],
-        };
+        let go_tc = Toolchain { test_command: Some("go test ./...".into()), ..bare(Language::Go) };
         let go_pack = build_starter_pack("go-hygiene", &go_tc).unwrap();
         let go_rule = go_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
         assert_line_rule(
@@ -1716,14 +1602,7 @@ mod tests {
         );
 
         // Java
-        let java_tc = Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: Some("mvn test".into()),
-            test_runner: None,
-            language: Language::Java,
-            migration_dirs: vec![],
-        };
+        let java_tc = Toolchain { test_command: Some("mvn test".into()), ..bare(Language::Java) };
         let java_p = propose(&[sentence(1, "Never skip tests.")], &java_tc);
         let java_rule = &java_p.proposals.iter().find(|p| p.rule.id == "no-skipped-tests").unwrap().rule;
         assert_line_rule(
@@ -1736,30 +1615,9 @@ mod tests {
     #[test]
     fn japanese_builtin_template_triggers_and_guards() {
         let node_pnpm = pnpm();
-        let no_pm = Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: Some("pnpm test".into()),
-            test_runner: None,
-            language: Language::Node,
-            migration_dirs: vec![],
-        };
-        let py_uv = Toolchain {
-            package_manager: Some("uv".into()),
-            lockfile: Some("uv.lock".into()),
-            test_command: Some("uv run pytest".into()),
-            test_runner: None,
-            language: Language::Python,
-            migration_dirs: vec![],
-        };
-        let rust_tc = Toolchain {
-            package_manager: Some("cargo".into()),
-            lockfile: Some("Cargo.lock".into()),
-            test_command: Some("cargo test".into()),
-            test_runner: None,
-            language: Language::Rust,
-            migration_dirs: vec![],
-        };
+        let no_pm = Toolchain { test_command: Some("pnpm test".into()), ..bare(Language::Node) };
+        let py_uv = py();
+        let rust_tc = rust();
 
         let assert_ja_proposes = |text: &str, tc: &Toolchain, expected_id: &str| {
             let sents = ratchet_syntax::guidance::split_sentences("CLAUDE.md", text);
@@ -1769,12 +1627,7 @@ mod tests {
                 .iter()
                 .find(|prop| prop.rule.id == expected_id)
                 .unwrap_or_else(|| panic!("expected `{expected_id}` on {text:?} via propose, got {:?}", p.proposals));
-            match crate::commands::run_fixtures(&prop.rule) {
-                crate::commands::FixtureOutcome::Ran { total, failures } => {
-                    assert!(total >= 2 && failures.is_empty(), "{expected_id} fixtures failed: {failures:?}");
-                }
-                other => panic!("{expected_id} unexpected fixture outcome: {other:?}"),
-            }
+            assert_examples_hold(&prop.rule, text);
             let direct = match_enforceable_sentence("CLAUDE.md", 1, text, tc)
                 .unwrap_or_else(|| panic!("expected match_enforceable_sentence on {text:?}"));
             assert_eq!(direct.rule.id, expected_id, "on {text:?}");
@@ -1838,26 +1691,10 @@ mod tests {
             assert_eq!(branch_prop.rule.id, "no-force-push", "{text}");
             assert!(branch_prop.rule.message.contains("main"), "{}", branch_prop.rule.message);
             assert!(branch_prop.rule.action().unwrap().matcher.pattern.is_some(), "{text}");
-            match crate::commands::run_fixtures(&branch_prop.rule) {
-                crate::commands::FixtureOutcome::Ran { total, failures } => {
-                    assert!(total >= 2 && failures.is_empty(), "{text}: {failures:?}");
-                }
-                other => panic!("{text}: unexpected fixture outcome: {other:?}"),
-            }
-            let mut enforced = branch_prop.rule.clone();
-            enforced.level = Level::Enforce;
-            let plan = ratchet_core::types::Plan {
-                version: 1,
-                rules: vec![enforced],
-                source_hash: String::new(),
-                replaces_personal: false,
-            };
+            assert_examples_hold(&branch_prop.rule, text);
+            assert!(denies(&branch_prop.rule, "git push -f origin main"), "{text}: expected `git push -f origin main` to fail");
             assert!(
-                !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse("git push -f origin main")).is_empty(),
-                "{text}: expected `git push -f origin main` to fail"
-            );
-            assert!(
-                ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse("git push -f origin feature/x")).is_empty(),
+                !denies(&branch_prop.rule, "git push -f origin feature/x"),
                 "{text}: expected `git push -f origin feature/x` to be allowed"
             );
         }
@@ -2098,7 +1935,6 @@ mod tests {
             propose(&[sentence(1, text)], tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
         }
         let none: Vec<String> = Vec::new();
-        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language, migration_dirs: vec![] };
         let yarn = Toolchain { package_manager: Some("yarn".into()), lockfile: Some("yarn.lock".into()), ..bare(Language::Node) };
 
         // What is removed is the assertions, not the tests.
@@ -2153,14 +1989,7 @@ mod tests {
     /// a double negative, a guess, hearsay, a permission, a condition).
     #[test]
     fn japanese_templates_match_english() {
-        let rust = Toolchain {
-            package_manager: Some("cargo".into()),
-            lockfile: Some("Cargo.lock".into()),
-            test_command: Some("cargo test".into()),
-            test_runner: None,
-            language: Language::Rust,
-            migration_dirs: vec![],
-        };
+        let rust = rust();
         // (Rust toolchain?, Japanese, English with the same meaning; "" = no rule).
         let cases: &[(bool, &str, &str)] = &[
             // package-manager
@@ -2486,14 +2315,7 @@ mod tests {
         assert!(report.is_empty(), "\n{report}");
 
         // Issue #12 yarn phrasings with no pre-detected package manager.
-        let no_pm = Toolchain {
-            package_manager: None,
-            lockfile: None,
-            test_command: None,
-            test_runner: None,
-            language: Language::Node,
-            migration_dirs: vec![],
-        };
+        let no_pm = bare(Language::Node);
         for text in [
             "パッケージマネージャ: yarn（npm/pnpm は使わない）",
             "この案件では **yarn** を使う。",
@@ -2516,22 +2338,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no `no-force-push` for {doc:?}: {:?}", p.proposals))
             .rule
             .clone();
-        match crate::commands::run_fixtures(&rule) {
-            crate::commands::FixtureOutcome::Ran { total, failures } => {
-                assert!(total >= 2 && failures.is_empty(), "{doc}: {failures:?}");
-            }
-            other => panic!("{doc}: unexpected fixture outcome: {other:?}"),
-        }
-        let plan = ratchet_core::types::Plan {
-            version: 1,
-            rules: vec![Rule { level: Level::Enforce, ..rule }],
-            source_hash: String::new(),
-            replaces_personal: false,
-        };
-        branches
-            .iter()
-            .map(|b| !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(&format!("git push -f origin {b}"))).is_empty())
-            .collect()
+        assert_examples_hold(&rule, doc);
+        branches.iter().map(|b| denies(&rule, &format!("git push -f origin {b}"))).collect()
     }
 
     /// A force-push ban is narrowed to one branch only when every sentence
@@ -2623,12 +2431,7 @@ mod tests {
         let p = propose(&sentences, &Toolchain { package_manager: None, lockfile: None, ..pnpm() });
         assert_eq!(p.proposals.len(), 1, "{text}: {:?}", p.proposals);
         let rule = p.proposals[0].rule.clone();
-        match crate::commands::run_fixtures(&rule) {
-            crate::commands::FixtureOutcome::Ran { total, failures } => {
-                assert!(total >= 2 && failures.is_empty(), "{text}: {failures:?}");
-            }
-            other => panic!("{text}: unexpected fixture outcome: {other:?}"),
-        }
+        assert_examples_hold(&rule, text);
         rule
     }
 
@@ -2792,14 +2595,7 @@ mod tests {
     /// why, unless the guidance itself names the manager to use.
     #[test]
     fn two_disagreeing_lockfiles_give_no_package_manager_rule_unless_the_guidance_names_one() {
-        let tc = Toolchain {
-            package_manager: None,
-            lockfile: Some("bun.lockb".into()),
-            test_command: Some("npm test".into()),
-            test_runner: None,
-            language: Language::Node,
-            migration_dirs: vec![],
-        };
+        let tc = Toolchain { lockfile: Some("bun.lockb".into()), test_command: Some("npm test".into()), ..bare(Language::Node) };
         let doc = "- Run `npm install`, then `npm run dev`.\n- No `npm run build` as a smoke test; dev mode is enough.\n";
         let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", doc), &tc);
         assert!(!p.proposals.iter().any(|prop| prop.pack == "package-manager"), "{:?}", p.proposals);
@@ -2908,9 +2704,6 @@ mod tests {
         }
     }
 
-    /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
-    /// when the sentence bans them, and are allowed when the guidance says
-    /// to use them instead.
     /// A sentence that says to run another test runner is not a rule that
     /// requires the detected command: the agent that runs `phpunit`, as told,
     /// is not blocked until it runs `npm test`.
@@ -3007,7 +2800,7 @@ mod tests {
     /// msrbuilds/elementor-mcp AGENTS.md:76 and :455, as written.
     #[test]
     fn a_ban_limited_to_a_pair_the_main_checkout_or_a_subject_is_capped_at_warn() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        let tc = bare(Language::Unknown);
         let capped = [
             ("**Templates library store.** Tests that seed the `CACHE_KEY` transient exercise only the legacy branch. Never run `git stash` / `git stash pop` as a pair in the main repo to test a clean tree: with only `pro/` dirty nothing is stashed and the pop applies an old unrelated stash (`backup-before-canonical-3.15.1-sync`). Tests: `pro/tests/unit/library/TemplatesStoreTest.php`.", "no-git-stash"),
             ("- **WP-CLI output carries other plugins' PHP notices on stdout** (Elementor's deprecations here); smoke scripts must filter captured values to their expected shape, never `tail -1`.", "no-tail-1"),
@@ -3063,8 +2856,7 @@ mod tests {
     /// `--`, and its own examples hold, so `lint --fix --rules` writes it.
     #[test]
     fn a_bare_double_dash_in_a_quoted_command_is_not_a_flag() {
-        use crate::commands::{run_fixtures, FixtureOutcome};
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        let tc = bare(Language::Unknown);
         for (text, id, without) in [
             ("Never run `git add -- .`.", "no-git-add", "git add ."),
             ("Never run `git checkout -- .`.", "no-git-checkout", "git checkout ."),
@@ -3075,10 +2867,7 @@ mod tests {
             assert!(!spec.matcher.flags.iter().any(|f| f == "--"), "{text}: {:?}", spec.matcher);
             let Fixtures::Action { matching, .. } = &rule.tests else { panic!("not action fixtures") };
             assert!(matching.iter().any(|m| m == without) && matching.iter().any(|m| m.ends_with("-- .")), "{text}: {matching:?}");
-            match run_fixtures(rule) {
-                FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
-                other => panic!("{text}: {other:?}"),
-            }
+            assert_examples_hold(rule, text);
             assert_eq!(match_enforceable_sentence("CLAUDE.md", 1, text, &tc).map(|p| p.rule.id), Some(id.to_string()));
         }
     }
@@ -3151,6 +2940,9 @@ mod tests {
         assert_eq!(env.proposals.len(), 1, "{:?}", env.left_as_prose);
     }
 
+    /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
+    /// when the sentence bans them, and are allowed when the guidance says
+    /// to use them instead.
     #[test]
     fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
         let rust = Toolchain { language: Language::Rust, ..pnpm() };
@@ -3171,10 +2963,7 @@ mod tests {
                 .find(|prop| prop.rule.id == "no-new-suppressions")
                 .unwrap_or_else(|| panic!("{text}: {:?}", p.proposals))
                 .rule;
-            match crate::commands::run_fixtures(rule) {
-                crate::commands::FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
-                other => panic!("{text}: {other:?}"),
-            }
+            assert_examples_hold(rule, text);
             let RuleSpec::Artifact(ArtifactCheck::Line(check)) = &rule.spec else { panic!("{text}: {:?}", rule.spec) };
             assert_eq!(Regex::new(&check.pattern).unwrap().is_match(line), *flagged, "{text}: {} on {line}", check.pattern);
             // The other suppression is flagged either way.

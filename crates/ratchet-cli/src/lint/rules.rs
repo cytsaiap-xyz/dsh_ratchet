@@ -412,15 +412,15 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
     for group in groups(input) {
         // (rule, where it is defined, its shape, what it matches with)
         let mut catchers: Vec<(&Rule, String, Shape, ExampleMatcher)> = Vec::new();
-        // (rule, diag_file, default_pos, fix_pos, require_pos, place)
-        let mut all_rules: Vec<(&Rule, &str, Pos, Pos, Pos, String)> = Vec::new();
+        // (rule, diag_file, fix_pos, require_pos, place)
+        let mut all_rules: Vec<(&Rule, &str, Pos, Pos, String)> = Vec::new();
 
         for rule in group.sidecar {
             let place = paths::CHECKS_FILE.to_owned();
             if let Some(shape) = shape(rule).filter(|_| branches_of(rule).is_empty()) {
                 catchers.push((rule, place.clone(), shape, ExampleMatcher::new(rule)));
             }
-            all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), Pos::new(1, 1), place));
+            all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), place));
         }
         for file in &group.files {
             for rule in &file.compiled.rules {
@@ -428,10 +428,9 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                 if let Some(shape) = shape(&rule.rule).filter(|_| branches_of(&rule.rule).is_empty()) {
                     catchers.push((&rule.rule, place.clone(), shape, ExampleMatcher::new(&rule.rule)));
                 }
-                let bpos = block_pos(&file.file, rule);
                 let fix_pos = block_entry_pos(&file.file, rule, "fix");
                 let req_pos = block_entry_pos(&file.file, rule, "require");
-                all_rules.push((&rule.rule, &file.file.path, bpos, fix_pos, req_pos, place));
+                all_rules.push((&rule.rule, &file.file.path, fix_pos, req_pos, place));
             }
         }
 
@@ -472,7 +471,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
 
         // 2. Concrete `fix:` commands (against `when: run`) and
         //    `when: finish` required commands (`when: finish` vs `when: run`).
-        for &(rule, diag_file, _bpos, fix_pos, req_pos, ref here) in &all_rules {
+        for &(rule, diag_file, fix_pos, req_pos, ref here) in &all_rules {
             let id = rule.id.as_str();
             if matches!(shape(rule), Some(Shape::Command | Shape::Read | Shape::Tool)) {
                 if let Some(fix_cmd) = rule.fix.as_deref().and_then(concrete_fix_command) {

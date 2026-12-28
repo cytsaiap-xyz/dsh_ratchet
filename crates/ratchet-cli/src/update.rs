@@ -167,7 +167,7 @@ fn check_provenance(archive: &Path, archive_name: &str, tag: &str, base_url: &st
     if base_url != DEFAULT_REPO_URL && !test_gh {
         return not("not a release of the official repository");
     }
-    let attested = parse_semver(tag.trim_start_matches('v')).is_some_and(|(major, minor, patch, _)| (major, minor, patch) >= FIRST_ATTESTED);
+    let attested = semver_parts(tag.trim_start_matches('v')).is_some_and(|(version, _)| version >= FIRST_ATTESTED);
     if !attested {
         return not("releases before v0.2.1 have no attestation");
     }
@@ -342,13 +342,6 @@ fn semver_parts(v: &str) -> Option<(Triple, Option<&str>)> {
         return None;
     }
     Some(((major, minor, patch), pre))
-}
-
-/// Parses a `major.minor.patch` tuple (ignoring optional leading `v` and any
-/// `-prerelease` / `+build` suffix), and whether there is a prerelease part.
-fn parse_semver(v: &str) -> Option<(u64, u64, u64, bool)> {
-    let ((major, minor, patch), pre) = semver_parts(v)?;
-    Some((major, minor, patch, pre.is_some()))
 }
 
 /// Semver precedence of two prerelease parts (`rc.9` < `rc.10`): each
@@ -755,7 +748,9 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     let same_version = current_tag == target_tag;
     let newer = is_newer(CURRENT_VERSION, &target_tag);
 
-    if opts.check {
+    // A run with nothing to install says what `--check` says of it.
+    let nothing_to_do = same_version || (latest.is_some() && !newer);
+    if opts.check || (nothing_to_do && !opts.force) {
         if opts.json {
             let doc = serde_json::json!({
                 "version": 1,
@@ -764,7 +759,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
                 "target_version": target_tag,
                 "target": target,
                 "update_available": newer,
-                "up_to_date": same_version || (latest.is_some() && !newer),
+                "up_to_date": nothing_to_do,
                 "updated": false,
             });
             crate::style::out_json(&doc)?;
@@ -777,25 +772,6 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         } else {
             outln!("{target_tag} is older than ratchet {current_tag}, which is installed.");
             outln!("Run `ratchet update --version {target_tag}` to go back to it.");
-        }
-        return Ok(0);
-    }
-
-    if (same_version || (opts.version.is_none() && !newer)) && !opts.force {
-        if opts.json {
-            let doc = serde_json::json!({
-                "version": 1,
-                "current": current_tag,
-                "latest": latest,
-                "target_version": target_tag,
-                "target": target,
-                "update_available": false,
-                "up_to_date": true,
-                "updated": false,
-            });
-            crate::style::out_json(&doc)?;
-        } else {
-            outln!("{}", up_to_date_line(&current_tag, latest));
         }
         return Ok(0);
     }
@@ -1063,8 +1039,8 @@ mod tests {
         assert!(!is_newer("0.4.0", "v0.4.0+build-5"));
         assert!(!is_newer("0.4.0-rc.1+a", "v0.4.0-rc.1+b"));
         assert!(is_newer("0.4.0-rc.1", "v0.4.0-rc.2+build.7"));
-        assert_eq!(parse_semver("v0.4.0+build-5"), Some((0, 4, 0, false)));
-        assert_eq!(parse_semver("0.4.0-rc.1+build-5"), Some((0, 4, 0, true)));
+        assert_eq!(semver_parts("v0.4.0+build-5"), Some(((0, 4, 0), None)));
+        assert_eq!(semver_parts("0.4.0-rc.1+build-5"), Some(((0, 4, 0), Some("rc.1"))));
         // Not semver: offered, as before.
         assert!(is_newer("0.4.0", "vnext"));
     }

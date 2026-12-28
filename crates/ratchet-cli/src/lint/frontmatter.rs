@@ -9,10 +9,6 @@ use super::facts::{Cached, REPO_INDEX_SKIP_DIRS};
 use super::prose::{col_at, describes_repo, is_specimen};
 use super::{block_pos, clip, rule_line, FrontmatterData, FrontmatterGlob, LintFile};
 
-// ---------------------------------------------------------------------------
-// E006 & W108: YAML frontmatter validation and zero-match glob detection
-// ---------------------------------------------------------------------------
-
 pub(super) fn is_skill_md_path(path: &str) -> bool {
     path.rsplit(['/', '\\']).next().unwrap_or(path) == SKILL_FILE_NAME
 }
@@ -406,6 +402,10 @@ fn split_glob_items(raw: &str) -> Vec<String> {
     out
 }
 
+fn push_globs(globs: &mut Vec<FrontmatterGlob>, key: &str, items: &str, line: u32, col: u32) {
+    globs.extend(split_glob_items(items).into_iter().map(|pattern| FrontmatterGlob { key: key.to_owned(), pattern, line, col }));
+}
+
 fn has_unquoted_colon_space(plain: &str) -> bool {
     let bytes = plain.as_bytes();
     if bytes.ends_with(b":") {
@@ -533,14 +533,7 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                             flow_accum.push(' ');
                             flow_accum.push_str(clean);
                             if flow_depth == 0 {
-                                for pat in split_glob_items(&flow_accum) {
-                                    globs.push(FrontmatterGlob {
-                                        key: k.clone(),
-                                        pattern: pat,
-                                        line: flow_open_line,
-                                        col: flow_open_col,
-                                    });
-                                }
+                                push_globs(&mut globs, k, &flow_accum, flow_open_line, flow_open_col);
                                 flow_accum.clear();
                             }
                         }
@@ -578,30 +571,21 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
             }
         }
 
-        if indent == 0 {
-            // YAML allows indent-0 block sequence items immediately under an empty-value key.
-            if is_item {
-                if let Some((ref k, _)) = current_key {
-                    if current_key_inline_empty {
-                        let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
-                        let item = strip_yaml_inline_comment(item_raw).trim();
-                        if !item.is_empty() {
-                            key_has_value.insert(k.clone(), true);
-                            if is_glob_frontmatter_key(k) {
-                                let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
-                                for pat in split_glob_items(item) {
-                                    globs.push(FrontmatterGlob {
-                                        key: k.clone(),
-                                        pattern: pat,
-                                        line: line_no,
-                                        col: item_col,
-                                    });
-                                }
-                            }
-                        }
-                        continue;
-                    }
+        // YAML allows indent-0 block sequence items immediately under an empty-value key.
+        if let Some((k, _)) = current_key.as_ref().filter(|_| is_item && (indent > 0 || current_key_inline_empty)) {
+            let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+            let item = strip_yaml_inline_comment(item_raw).trim();
+            if !item.is_empty() {
+                key_has_value.insert(k.clone(), true);
+                if is_glob_frontmatter_key(k) {
+                    push_globs(&mut globs, k, item, line_no, col_at(raw_line, raw_line.len() - item_raw.len()));
                 }
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            if is_item {
                 errors.push(Diagnostic::new(
                     Code::E006,
                     path,
@@ -693,14 +677,7 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                                     key_has_value.entry(key.clone()).or_insert(false);
                                 }
                                 if is_glob_frontmatter_key(&key) {
-                                    for pat in split_glob_items(val) {
-                                        globs.push(FrontmatterGlob {
-                                            key: key.clone(),
-                                            pattern: pat,
-                                            line: line_no,
-                                            col: val_col,
-                                        });
-                                    }
+                                    push_globs(&mut globs, &key, val, line_no, val_col);
                                 }
                             }
                         }
@@ -719,14 +696,7 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                                 key_has_value.entry(key.clone()).or_insert(false);
                             }
                             if is_glob_frontmatter_key(&key) {
-                                for pat in split_glob_items(val) {
-                                    globs.push(FrontmatterGlob {
-                                        key: key.clone(),
-                                        pattern: pat,
-                                        line: line_no,
-                                        col: val_col,
-                                    });
-                                }
+                                push_globs(&mut globs, &key, val, line_no, val_col);
                             }
                         }
                         Ok(depth) => {
@@ -769,19 +739,12 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                         key_has_value.entry(key.clone()).or_insert(false);
                     }
                     if is_glob_frontmatter_key(&key) && !is_null {
-                        for pat in split_glob_items(val) {
-                            globs.push(FrontmatterGlob {
-                                key: key.clone(),
-                                pattern: pat,
-                                line: line_no,
-                                col: val_col,
-                            });
-                        }
+                        push_globs(&mut globs, &key, val, line_no, val_col);
                     }
                 }
             }
         } else {
-            // Indented line (`indent > 0`): list item, nested mapping, or continuation.
+            // Indented line (`indent > 0`): nested mapping or continuation.
             let Some((ref k, _)) = current_key else {
                 errors.push(Diagnostic::new(
                     Code::E006,
@@ -792,27 +755,8 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                 has_parse_error = true;
                 continue;
             };
-            if is_item {
-                let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
-                let item = strip_yaml_inline_comment(item_raw).trim();
-                if !item.is_empty() {
-                    key_has_value.insert(k.clone(), true);
-                    if is_glob_frontmatter_key(k) {
-                        let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
-                        for pat in split_glob_items(item) {
-                            globs.push(FrontmatterGlob {
-                                key: k.clone(),
-                                pattern: pat,
-                                line: line_no,
-                                col: item_col,
-                            });
-                        }
-                    }
-                }
-            } else {
-                // Nested key-value or folded continuation line.
-                key_has_value.insert(k.clone(), true);
-            }
+            // Nested key-value or folded continuation line.
+            key_has_value.insert(k.clone(), true);
         }
     }
 

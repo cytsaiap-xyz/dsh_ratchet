@@ -68,8 +68,6 @@ counts() {
     local dir="$corpus/repos/${repo//\//__}"
     [ -d "$dir" ] || { echo "missing $repo: run \`scripts/corpus.sh fetch\`" >&2; return 1; }
     local out="$corpus/results/${repo//\//__}.txt"
-    # No state, no personal rules, no colour: the output depends on the
-    # repository and the binary alone.
     lint_repo "$ratchet" "$dir" > "$out"
     { grep -oE '^[^ ]+: (error|warning)\[[EW][0-9]+\]' "$out" || true; } | sed -E 's/.*\[([EW][0-9]+)\]$/\1/' | sort | uniq -c \
       | while read -r count code; do printf '%s\t%s\t%s\n' "$repo" "$code" "$count"; done || true

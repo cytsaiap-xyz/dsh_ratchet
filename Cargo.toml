@@ -72,7 +72,6 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
-debug = false
 
 [profile.dev]
 debug = "line-tables-only"
