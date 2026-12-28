@@ -1312,11 +1312,10 @@ expect_contains "doctor --fix --json lists fixes_applied" '"re-syncedharnesshook
 # ---------------------------------------------------------------------------
 echo "== v3 UX: Codex & Cursor harnesses, setup, lint --fix --rules, propose --stdin, try"
 repo10="$work/repo10"
-mkdir -p "$repo10/.codex" "$repo10/scripts"
+mkdir -p "$repo10/.codex"
 (cd "$repo10" && git init -q -b main)
 printf '{"name":"v3demo","scripts":{"test":"vitest run"}}\n' > "$repo10/package.json"
 printf 'lockfileVersion: "9.0"\n' > "$repo10/pnpm-lock.yaml"
-printf '#!/bin/sh\n' > "$repo10/scripts/build.sh"
 cat > "$repo10/.cursorrules" <<'EOF'
 Always use pnpm. Never run npm, npx or yarn.
 Never commit with --no-verify.
