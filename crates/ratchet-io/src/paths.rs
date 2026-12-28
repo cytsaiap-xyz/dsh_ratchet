@@ -189,7 +189,6 @@ pub fn is_ephemeral_binary(path: &Path) -> bool {
         || text.contains("/target/release/")
         || text.starts_with("target/debug/")
         || text.starts_with("target/release/")
-        || text.starts_with("/tmp/")
         || text.contains("/tmp/")
 }
 
@@ -681,11 +680,6 @@ impl Resolver {
     }
 }
 
-/// Where a write to `abs` would land (`Resolver::resolve`, for one path).
-fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
-    Resolver::new(abs).resolve(abs)
-}
-
 /// Where `<root>/<rel>` really is, when a symbolic link on the way takes it
 /// out of the repository; `None` when it stays inside `root` (links between
 /// places in the repository included), or does not exist yet below a real
@@ -718,7 +712,7 @@ pub fn leaves_root(root: &Path, rel: &str) -> Option<PathBuf> {
         return None;
     }
     let abs = root.join(rel);
-    let Some(resolved) = resolve_write_target(&abs) else { return Some(abs) };
+    let Some(resolved) = Resolver::new(root).resolve(&abs) else { return Some(abs) };
     let inside = canonical_root(root).is_some_and(|canon| resolved.starts_with(canon));
     (!inside).then_some(resolved)
 }

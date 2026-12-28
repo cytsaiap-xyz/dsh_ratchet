@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 use ratchet_core::skill::MAX_SKILL_BYTES;
 
+pub use crate::paths::home_dir;
 use crate::plan::{self, InputStamp};
 
 /// File name of the opt-in list inside the config directory.
@@ -61,11 +62,6 @@ fn env_path(name: &str) -> Option<PathBuf> {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
         _ => None,
     }
-}
-
-/// `$HOME`, else `%USERPROFILE%`, else `%HOMEDRIVE%%HOMEPATH%`.
-pub fn home_dir() -> Option<PathBuf> {
-    crate::paths::home_dir()
 }
 
 /// `$RATCHET_CONFIG_DIR` (tests), else `$XDG_CONFIG_HOME/ratchet`, else

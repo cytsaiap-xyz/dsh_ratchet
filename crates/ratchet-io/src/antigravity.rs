@@ -316,13 +316,7 @@ pub fn remove_hooks(root: &Path) -> Result<bool> {
 
 /// [`remove_hooks`] with an explicit state directory.
 pub fn remove_hooks_in(root: &Path, state_dir: &Path) -> Result<bool> {
-    remove_json_file(root, HOOKS_FILE, state_dir, &MARKERS, |old| {
-        if old.get(HOOK_NAME).is_none() {
-            old.clone()
-        } else {
-            apply_entry(old, None)
-        }
-    })
+    remove_json_file(root, HOOKS_FILE, state_dir, &MARKERS, |old| apply_entry(old, None))
 }
 
 /// Ratchet created the hooks file (it did not exist before the first sync),
