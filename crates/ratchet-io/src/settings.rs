@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ratchet_core::types::{ArtifactCheck, HandlerSpec, HookEventName, Kind, Level, Plan, POWERSHELL_TOOL};
+use ratchet_core::types::{HandlerSpec, HookEventName, Kind, Level, Plan, POWERSHELL_TOOL};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -122,10 +122,21 @@ pub struct SyncReport {
     pub stamp: String,
 }
 
+/// What a Stop needs beside its `command:` checks: its own deadline of 4 s, and
+/// a second or two to end what still runs.
+const STOP_ITSELF_SECS: u32 = 6;
+
+/// The timeout of the `Stop` handler among `specs`, for a harness that gives
+/// one without `command:` checks `least` seconds.
+pub(crate) fn stop_timeout_secs(specs: &[HandlerSpec], least: u32) -> u32 {
+    specs.iter().filter(|h| h.event == HookEventName::Stop).map(|h| h.timeout_secs).fold(least, u32::max)
+}
+
 /// All handlers the plan needs, sorted: `action::pre_tool_use_handlers`,
 /// `freshness::evidence_handlers`, and, when the plan has any supported
 /// artifact or freshness rule, one `SessionStart` handler (timeout 2) and one
-/// `Stop` handler (timeout 10), both async only when every artifact and
+/// `Stop` handler (timeout 10, and with `command:` checks what those may take
+/// and `STOP_ITSELF_SECS`), both async only when every artifact and
 /// freshness rule is `shadow`. Evidence handlers are async only when every
 /// freshness rule is `shadow`. A plan with `replaces_personal` always has a
 /// sync `SessionStart` handler.
@@ -150,15 +161,13 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
             is_async: level == Level::Shadow,
             timeout_secs: 2,
         });
-        let has_cmd_check = plan
-            .rules_of(Kind::Artifact)
-            .any(|r| matches!(r.artifact(), Some(ArtifactCheck::Command(_))));
+        let commands = ratchet_core::artifact::stop_commands_secs(plan);
         handlers.push(HandlerSpec {
             event: HookEventName::Stop,
             matcher: None,
             if_filter: None,
             is_async: level == Level::Shadow,
-            timeout_secs: if has_cmd_check { 15 } else { 10 },
+            timeout_secs: if commands > 0 { commands + STOP_ITSELF_SECS } else { 10 },
         });
     }
     // A replaced personal rule is told once per session. A plan whose
@@ -605,6 +614,39 @@ mod tests {
                 "Notification": [ { "hooks": [ { "type": "command", "command": "notify", "args": ["hook"] } ] } ]
             }
         })
+    }
+
+    /// Every harness waits for as long as the `command:` checks may take
+    /// together, and for the hook itself on top.
+    #[test]
+    fn a_stop_with_command_checks_has_the_time_they_may_take() {
+        let check = |id: &str, timeout: &str| {
+            format!(
+                "  - id: {id}\n    kind: artifact\n    from: {{ source: AGENTS.md, quote: \"q\" }}\n    level: enforce\n    \
+                 check: {{ command: {{ run: \"true\"{timeout} }} }}\n    message: \"m\"\n"
+            )
+        };
+        let stop_secs = |timeouts: &[&str]| {
+            let checks: Vec<String> = timeouts.iter().enumerate().map(|(i, t)| check(&format!("c{i}"), t)).collect();
+            let plan = crate::testutil::plan(&checks.iter().map(String::as_str).collect::<Vec<_>>());
+            let claude = stop_timeout_secs(&handlers_for(&plan), 0);
+            let others = [
+                crate::codex::apply_hooks_block(&json!({}), &plan, "/r", "s").0["hooks"]["Stop"][0]["hooks"][0]["timeout"].clone(),
+                crate::cursor::apply_hooks_block(&json!({}), &plan, "/r", "s").0["hooks"]["stop"][0]["timeout"].clone(),
+                crate::copilot::apply_hooks_block(&json!({}), &plan, "/r", "s").0["hooks"]["agentStop"][0]["timeoutSec"].clone(),
+                json!(crate::gemini::apply_hooks_block(&json!({}), &plan, "/r", "s").0["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"]
+                    .as_u64()
+                    .map(|ms| ms / 1000)),
+            ];
+            assert!(others.iter().all(|secs| secs.as_u64() == Some(u64::from(claude.max(15)))), "{timeouts:?}: {others:?}");
+            claude
+        };
+        assert_eq!(stop_secs(&[""]), 16);
+        assert_eq!(stop_secs(&["", "", ", timeout_secs: 30"]), 56);
+        assert_eq!(stop_secs(&[", timeout_secs: 2"]), 8);
+        // One gets 60 s at most, and all of them 120 s.
+        assert_eq!(stop_secs(&[", timeout_secs: 300"]), 66);
+        assert_eq!(stop_secs(&[", timeout_secs: 300"; 3]), 126);
     }
 
     #[test]

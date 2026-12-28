@@ -418,15 +418,15 @@ check "hanging stdin ends at the watchdog deadline (< 1 s)" test "$(( (t1 - t0) 
 
 echo "== a git that hangs"
 mkdir -p "$work/slowbin"
-printf '#!/bin/sh\nsleep 5\n' > "$work/slowbin/git"; chmod +x "$work/slowbin/git"
+printf '#!/bin/sh\nsleep 9\n' > "$work/slowbin/git"; chmod +x "$work/slowbin/git"
 for ev in Stop SessionStart; do
-  if [ "$ev" = Stop ]; then payload="$(stop sSlow false 'Done.')"; else payload="$(session_start sSlow2)"; fi
+  if [ "$ev" = Stop ]; then payload="$(stop sSlow false 'Done.')"; most=5; else payload="$(session_start sSlow2)"; most=2; fi
   t0=$(date +%s%N)
   o="$(printf '%s' "$payload" | (cd "$repo" && PATH="$work/slowbin:$PATH" env -u RATCHET_DEADLINE_SCALE "$bin" hook "$ev") 2>&1)"; code=$?
   t1=$(date +%s%N)
   expect_code "$ev with a hanging git exits 0" 0 "$code" "$o"
   expect_empty "$ev with a hanging git prints nothing" "$o"
-  check "$ev with a hanging git ends within its deadline (< 2 s)" test "$(( (t1 - t0) / 1000000 ))" -lt 2000
+  check "$ev with a hanging git ends within its deadline (< $most s)" test "$(( (t1 - t0) / 1000000 ))" -lt "${most}000"
 done
 
 # ---------------------------------------------------------------------------
@@ -1547,6 +1547,10 @@ else
   echo "skip  the OpenCode plugin under node (no node that reads TypeScript)"
 fi
 
+# Windsurf: the first prompt starts the session, silently.
+out="$(printf '{"agent_action_name":"pre_user_prompt","trajectory_id":"ws0","tool_info":{"user_prompt":"Fix the bug"}}' | (cd "$repo13" && "$bin" hook pre_user_prompt --harness windsurf) 2>&1)"; code=$?
+expect_code "windsurf pre_user_prompt exits 0" 0 "$code" "$out"
+expect_empty "windsurf pre_user_prompt says nothing" "$out"
 # Windsurf hook (pre_run_command deny -> exit 2 + stderr; allow -> exit 0)
 out="$(printf '{"agent_action_name":"pre_run_command","trajectory_id":"ws1","tool_info":{"command_line":"npm install zod","cwd":"%s"}}' "$repo13" | (cd "$repo13" && "$bin" hook pre_run_command --harness windsurf) 2>"$work/stderr")"; code=$?; err="$(cat "$work/stderr")"
 expect_code "windsurf pre_run_command deny exits 2" 2 "$code" "$out$err"

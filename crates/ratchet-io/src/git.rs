@@ -36,6 +36,23 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 /// A child printing more than this is treated as a failure.
 const MAX_CHILD_OUTPUT: u64 = 64 * 1024 * 1024;
+
+/// git printed more than `MAX_CHILD_OUTPUT`.
+#[derive(Debug)]
+struct TooLarge(String);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git {}: output too large", self.0)
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// Whether git had an answer that is longer than it is read for.
+pub fn is_too_large(error: &anyhow::Error) -> bool {
+    error.is::<TooLarge>()
+}
 /// Untracked files larger than this are not read (`binary: true`).
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 /// Untracked files beyond this many are identified by size and mtime only.
@@ -149,7 +166,7 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
         Ok(Ok(_)) => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("git {name}: output too large");
+            return Err(TooLarge(name.to_owned()).into());
         }
         Ok(Err(e)) => {
             let _ = child.kill();
@@ -495,6 +512,30 @@ fn is_pre_session(started: Option<u64>, meta: &std::fs::Metadata) -> bool {
 fn pre_session_ms(started_ms: u64, mtime_ms: u64, whole_seconds: bool) -> bool {
     let slack = if whole_seconds { 1000 } else { MTIME_SLACK_MS };
     mtime_ms.saturating_add(slack) < started_ms
+}
+
+/// Whether a moved file got its path after the session started. A move keeps
+/// the time a file was written, so on Unix the time of its inode is asked:
+/// its own, or that of a folder above it which was moved as a whole. A folder
+/// that got a new file since has both of its times from that, and says
+/// nothing. Elsewhere there is no such time, and the answer is false.
+#[cfg(unix)]
+fn moved_since(started: Option<u64>, root: &Path, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(started) = started else { return false };
+    let is_later = |meta: &std::fs::Metadata| {
+        let ms = u64::try_from(meta.ctime()).unwrap_or(0) * 1000 + u64::try_from(meta.ctime_nsec()).unwrap_or(0) / 1_000_000;
+        !pre_session_ms(started, ms, meta.ctime_nsec() == 0)
+    };
+    let of = |path: &str| std::fs::symlink_metadata(root.join(path)).ok();
+    let is_moved_folder = |meta: &std::fs::Metadata| (meta.ctime(), meta.ctime_nsec()) > (meta.mtime(), meta.mtime_nsec()) && is_later(meta);
+    of(path).is_some_and(|meta| is_later(&meta))
+        || path.match_indices('/').any(|(i, _)| of(&path[..i]).is_some_and(|meta| is_moved_folder(&meta)))
+}
+
+#[cfg(not(unix))]
+fn moved_since(_: Option<u64>, _: &Path, _: &str) -> bool {
+    false
 }
 
 fn sha_hex(parts: &[&[u8]]) -> String {
@@ -1827,8 +1868,12 @@ pub fn session_changes_by(
             Ok(parse_diff_impl(&diff.stdout, true, want_lines))
         };
         let told = match by_ids.then(|| NotCheckedOut::of(root, base_rev, &diff, deadline)).flatten() {
-            Some(out) => out.with_patch(&patch_of, want_lines)?,
-            None => (patch_of(&[], true)?, 0, false),
+            Some(out) => out.with_patch(&patch_of, want_lines),
+            None => patch_of(&[], true).map(|files| (files, 0, false)),
+        };
+        let told = match told {
+            Err(e) if by_ids && is_too_large(&e) => without_patch(root, base_rev, &diff, &patch_of, want_content, want_lines).ok_or(e)?,
+            told => told?,
         };
         Ok::<_, anyhow::Error>((told, used.into_inner()))
     };
@@ -1856,7 +1901,8 @@ pub fn session_changes_by(
         }
         let abs = root.join(&f.path);
         let Ok(meta) = std::fs::symlink_metadata(&abs) else { continue };
-        f.pre_session = is_pre_session(session_started_at, &meta);
+        f.pre_session = is_pre_session(session_started_at, &meta)
+            && !(f.status == FileStatus::Renamed && moved_since(session_started_at, root, &f.path));
         if f.binary {
             // The diff says only "Binary files differ": identify the content.
             f.change_hash = opaque_hash(&abs, &meta, true);
@@ -1864,7 +1910,7 @@ pub fn session_changes_by(
     }
 
     if untold_moves > 0 {
-        mark_moves_from_before(root, &mut files, deadline);
+        mark_moves_from_before(root, &mut files, session_started_at, deadline);
     }
 
     files.extend(untracked_changes(root, &others, session_started_at, want_content, want_lines, deadline)?);
@@ -1873,14 +1919,73 @@ pub fn session_changes_by(
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files, untold_moves, lines_left_out })
 }
 
+/// The changed files of a session whose patch is more than git is read for
+/// (`MAX_CHILD_OUTPUT`): what a rule about files needs, without their lines.
+/// `change_hash` is of the content in the checkout, as for a binary file, so a
+/// test run and the Stop after it agree. The lines that are wanted are asked
+/// for on their own, and are left out when those are too many as well.
+///
+/// The files, `ChangeSet::untold_moves` and `ChangeSet::lines_left_out`. `None`
+/// when `git diff --raw` gives no answer that can be read.
+fn without_patch(
+    root: &Path,
+    base_rev: &str,
+    diff: &dyn Fn(&[&str]) -> Result<Output>,
+    patch_of: PatchOf<'_>,
+    want_content: WantContent<'_>,
+    want_lines: WantLines<'_>,
+) -> Option<(Vec<FileChange>, usize, bool)> {
+    let args = [&RAW_ARGS[..], &["-M100%", base_rev, "--"]].concat();
+    let listed = diff(&args).ok().filter(Output::ok)?;
+    let raws = parse_raw_diff(&listed.stdout)?;
+    let count = |status| raws.iter().filter(|raw| raw.file.status == status).count();
+    let untold_moves = count(FileStatus::Deleted).min(count(FileStatus::Added));
+
+    let (wanted, others): (Vec<_>, Vec<_>) = raws.iter().partition(|raw| raw.has_new_content() && want_lines(&raw.file.path));
+    let ends = |raws: &[&RawChange]| raws.iter().flat_map(|raw| [Some(raw.file.path.clone()), raw.file.old_path.clone()]).flatten().collect();
+    let paths: Vec<String> = ends(&wanted);
+    let mut lines: Option<std::collections::BTreeMap<String, FileChange>> = Some(Default::default());
+    if !paths.is_empty() {
+        lines = pathspecs(&paths, &ends(&others))
+            .and_then(|specs| patch_of(&specs, false).ok())
+            .map(|files| files.into_iter().map(|file| (file.path.clone(), file)).collect());
+    }
+    let lines_left_out = lines.is_none();
+    let mut lines = lines.unwrap_or_default();
+
+    let files = raws.into_iter().map(|raw| {
+        let mut file = raw.file.clone();
+        file.change_hash = match file.status {
+            FileStatus::Deleted => raw.hash_of_ids(),
+            FileStatus::Renamed => hash_of_a_plain_move(&file),
+            _ => {
+                let abs = root.join(&file.path);
+                match std::fs::symlink_metadata(&abs) {
+                    // A submodule is a folder.
+                    Ok(meta) if !meta.is_dir() => opaque_hash(&abs, &meta, want_content(&file.path)),
+                    _ => raw.hash_of_ids(),
+                }
+            }
+        };
+        if let Some(told) = lines.remove(&file.path) {
+            (file.lines, file.binary) = (told.lines, told.binary);
+        }
+        file
+    });
+    Some((files.collect(), untold_moves, lines_left_out))
+}
+
 /// A deleted file is the user's work from before the session (`pre_session`)
 /// when it is the first end of a file that was moved, edited and not committed
 /// then, as the one renamed file would be. For that git compares the worktree
 /// with HEAD, where all these files are here and none has to be fetched.
 /// Without an answer they stay the session's.
-fn mark_moves_from_before(root: &Path, files: &mut [FileChange], deadline: Instant) {
-    let from_before: HashSet<String> =
-        files.iter().filter(|f| f.status == FileStatus::Added && f.pre_session).map(|f| f.path.clone()).collect();
+fn mark_moves_from_before(root: &Path, files: &mut [FileChange], started: Option<u64>, deadline: Instant) {
+    let from_before: HashSet<String> = files
+        .iter()
+        .filter(|f| f.status == FileStatus::Added && f.pre_session && !moved_since(started, root, &f.path))
+        .map(|f| f.path.clone())
+        .collect();
     if from_before.is_empty() {
         return;
     }

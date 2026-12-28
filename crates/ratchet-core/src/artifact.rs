@@ -57,11 +57,46 @@ pub fn scope_matches(scope: &Scope, path: &str) -> bool {
     included && !scope.exclude.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
 
+/// True when `file` is a change inside `scope`: at its path, or, moved, at the
+/// path it had. A file that leaves `scope` is gone from it.
+pub fn scope_has_change(scope: &Scope, file: &FileChange) -> bool {
+    scope_matches(scope, &file.path) || moved_from(file).is_some_and(|old| scope_matches(scope, old))
+}
+
+/// The path a moved file had: where a rule sees a deleted file.
+pub fn moved_from(file: &FileChange) -> Option<&str> {
+    file.old_path.as_deref().filter(|_| file.status == FileStatus::Renamed)
+}
+
 /// True when `path` matches any of `globs` (same glob semantics as
 /// `scope_matches`; an empty list matches nothing).
 pub fn any_glob_matches(globs: &[String], path: &str) -> bool {
     let path = strip_dot_slash(path);
     globs.iter().any(|g| FastGlob::matches_pattern(g, path))
+}
+
+/// How many seconds a `command:` check may take when the agent finishes,
+/// without a `timeout:` of its own.
+const STOP_COMMAND_SECS: u32 = 10;
+/// The most a `timeout:` gives it there. `ratchet check` allows more.
+const MAX_STOP_COMMAND_SECS: u32 = 60;
+/// The most all of them get together: the agent waits for them.
+const MAX_STOP_COMMANDS_SECS: u32 = 120;
+
+/// How many seconds this check may take when the agent finishes.
+pub fn stop_command_secs(check: &crate::types::CommandCheck) -> u32 {
+    check.timeout_secs.unwrap_or(STOP_COMMAND_SECS).clamp(1, MAX_STOP_COMMAND_SECS)
+}
+
+/// How many seconds the `command:` checks of `plan` may take together when the
+/// agent finishes: 0 without one. The handler in each harness gets this and
+/// the time of the hook itself (`settings::handlers_for`).
+pub fn stop_commands_secs(plan: &Plan) -> u32 {
+    let check = |rule: &Rule| match rule.artifact() {
+        Some(ArtifactCheck::Command(check)) => stop_command_secs(check),
+        _ => 0,
+    };
+    plan.rules_of(Kind::Artifact).map(check).fold(0, u32::saturating_add).min(MAX_STOP_COMMANDS_SECS)
 }
 
 /// Extensions of languages where a line that starts with `#` is code: the C
@@ -226,7 +261,7 @@ fn diff_hits<'a>(check: &DiffCheck, scope: &ScopeMatcher, file: &'a FileChange) 
                 }
             }
             FileStatus::Renamed => {
-                if let Some(old) = file.old_path.as_deref().filter(|old| scope.matches(old)) {
+                if let Some(old) = moved_from(file).filter(|old| scope.matches(old)) {
                     hits.push(old);
                 }
             }

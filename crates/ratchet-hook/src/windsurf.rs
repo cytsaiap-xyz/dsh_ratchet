@@ -2,6 +2,8 @@
 //!
 //! In: JSON payloads from `.windsurf/hooks.json`:
 //! `{agent_action_name, trajectory_id, execution_id, timestamp, tool_info}`:
+//! - `pre_user_prompt`: the first one of a conversation stands in for
+//!   `SessionStart`, which Windsurf does not have. The prompt is not read.
 //! - `pre_run_command`: `tool_info.{command_line, cwd}`
 //! - `pre_write_code`: `tool_info.{file_path, edits}`
 //! - `post_run_command`: `tool_info.{command_line, cwd, exit_code?, output?}`
@@ -31,12 +33,12 @@ const WRITE_PATH_KEYS: [&str; 3] = ["file_path", "path", "target_file"];
 
 struct WindsurfTranslator;
 
-/// Parses either a Windsurf Cascade hook event name (`pre_run_command`,
+/// Parses either a Windsurf Cascade hook event name (`pre_user_prompt`, `pre_run_command`,
 /// `pre_write_code`, `pre_read_code`, `pre_mcp_tool_use`, `post_run_command`,
 /// `post_write_code`, `post_cascade_response`) or a standard Ratchet hook event name.
 pub fn parse_event(event: &str) -> Option<HookEventName> {
     match normalize_event_name(event).as_str() {
-        "sessionstart" => Some(HookEventName::SessionStart),
+        "sessionstart" | "preuserprompt" => Some(HookEventName::SessionStart),
         "preruncommand" | "prewritecode" | "prereadcode" | "premcptooluse" | "pretooluse" => {
             Some(HookEventName::PreToolUse)
         }
@@ -60,7 +62,10 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    run_adapter_entry(&WindsurfTranslator, event, stdin, options, arm_watchdog, started)
+    // Windsurf shows no output of `pre_user_prompt`: a line for the user is left
+    // to the next event.
+    let quiet = Options { quiet: options.quiet || event == HookEventName::SessionStart, ..options.clone() };
+    run_adapter_entry(&WindsurfTranslator, event, stdin, &quiet, arm_watchdog, started)
 }
 
 fn take_windsurf_output(payload: &mut Value, info: &mut Value) -> Option<Value> {

@@ -1607,12 +1607,12 @@ fn a_long_line_of_assignments_and_commands_is_still_read() {
 fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
     // Stdin never closes, so the hook reaches its deadline with nothing
     // evaluated. `on_opaque: deny` asks for a deny; nothing else does.
-    let stuck = |dir: &Path, state: &Path, event: &str| {
+    let stuck = |dir: &Path, state: &Path, event: &str, scale: &str| {
         let mut child = entry(dir, state)
             .arg(event)
             // A debug build on a busy machine: the watchdog compiles the
-            // plan itself here, within four deadlines.
-            .env("RATCHET_DEADLINE_SCALE", "5")
+            // plan itself here, for which it has 400 ms.
+            .env("RATCHET_DEADLINE_SCALE", scale)
             .spawn()
             .unwrap();
         let started = Instant::now();
@@ -1629,15 +1629,15 @@ fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
     };
     let strict = npm_repo("deadline-opaque", "    on_opaque: deny\n");
     let state = scratch("deadline-opaque-state");
-    let (decision, reason) = decision(&stuck(&strict, &state, "PreToolUse"));
+    let (decision, reason) = decision(&stuck(&strict, &state, "PreToolUse", "5"));
     assert_eq!(decision, "deny", "{reason}");
     assert!(reason.contains("not checked: internal deadline exceeded") && reason.contains("on_opaque: deny"), "{reason}");
     // The key is about a command that cannot be read: Stop is not blocked.
-    assert_silent(&stuck(&strict, &state, "Stop"), "Stop under on_opaque: deny");
+    assert_silent(&stuck(&strict, &state, "Stop", "1"), "Stop under on_opaque: deny");
 
     let lax = npm_repo("deadline-default", "");
     let state = scratch("deadline-default-state");
-    assert_silent(&stuck(&lax, &state, "PreToolUse"), "PreToolUse with the default policy");
+    assert_silent(&stuck(&lax, &state, "PreToolUse", "5"), "PreToolUse with the default policy");
 }
 
 /// Bytes in every `sessions/*.fail` file under `state`: the fail-opens the
@@ -5841,4 +5841,166 @@ fn a_fail_closed_stop_without_an_answer_blocks_once() {
         assert_eq!(stop_with(&dir, "s1", true, "Done.").exit_code, 0);
     }
     assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
+}
+
+/// Moved out of the folders a finish rule covers, a file is gone from them:
+/// the rule asks for its tests, whether git tells a deleted file or, once the
+/// new one is staged, a moved one, and a run counts through both.
+#[test]
+fn a_file_moved_out_of_a_finish_rules_folders_asks_for_its_tests() {
+    let dir = custom_repo("moved-out", &finish_rules(r#"["src/**"]"#, ""));
+    write(&dir, "src/keep.ts", "export {};\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "keep"]);
+    // Written before the session, which a move does not change.
+    std::thread::sleep(Duration::from_millis(60));
+    start(&dir, "s1");
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    std::fs::rename(dir.join("src/a.ts"), dir.join("lib/a.ts")).unwrap();
+    assert!(block_message(&stop(&dir, "s1")).contains("[tests]"));
+    ran(&dir, "s1", "pnpm test", true);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    git(&dir, &["add", "-A"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "the run before `git add` counts");
+    git(&dir, &["commit", "-qm", "move"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "and after the commit");
+
+    // Only the file is moved back: its content is that of the start.
+    std::fs::rename(dir.join("lib/a.ts"), dir.join("src/a.ts")).unwrap();
+    git(&dir, &["add", "-A"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}
+
+/// `git mv` keeps the time a file was written, which is before the session.
+/// The time of the move tells it from one the user had staged before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staged_move_belongs_to_the_session_it_was_made_in() {
+    let checks = finish_rules(r#"["src/**"]"#, "");
+    for whole_folder in [false, true] {
+        let moved = |dir: &Path| {
+            if whole_folder {
+                git(dir, &["mv", "src", "lib"]);
+            } else {
+                std::fs::create_dir(dir.join("lib")).unwrap();
+                git(dir, &["mv", "src/a.ts", "lib/a.ts"]);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        };
+        let dir = custom_repo("staged-move", &checks);
+        std::thread::sleep(Duration::from_millis(60));
+        start(&dir, "s1");
+        moved(&dir);
+        assert!(block_message(&stop(&dir, "s1")).contains("[tests]"), "{whole_folder}");
+
+        let dir = custom_repo("staged-before", &checks);
+        moved(&dir);
+        start(&dir, "s1");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{whole_folder}");
+    }
+}
+
+/// A `command:` rule runs when a file leaves its folders.
+#[test]
+fn a_command_check_runs_for_a_file_moved_out_of_its_scope() {
+    let dir = counted_checks("moved-out-check", &[("build", "enforce", "    scope: { paths: [\"pkg/**\"] }\n", FAILS)]);
+    write(&dir, "pkg/b.ts", "export const b = 1;\nexport const c = 2;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "b"]);
+    start(&dir, "s2");
+    assert_eq!(stop(&dir, "s2"), HookOutput::silent());
+    assert_eq!(runs_of(&dir, "build"), 0);
+    git(&dir, &["mv", "pkg/b.ts", "src/b.ts"]);
+    assert!(block_message(&stop(&dir, "s2")).contains("build failed"));
+    assert_eq!(runs_of(&dir, "build"), 1);
+}
+
+/// A change with more lines than git is read for (64 MiB) leaves the finish
+/// rules on: they ask for the tests, take the run, and ask again after an
+/// edit. Lines a rule reads are told of the files it covers; where those are
+/// too many as well, one line says so.
+#[test]
+fn a_very_large_change_leaves_the_finish_rules_on() {
+    let line_rule = |paths: &str| {
+        artifact_rule(&format!("scope: {{ paths: [\"{paths}\"] }}\n    {LINE_CHECK}")).replace("level: shadow", "level: enforce")
+            + "    tests: { invalid: [\"vi.mock('x')\"], valid: [\"vi.fn()\"] }\n"
+    };
+    for (paths, reads_lines) in [("src/**", true), ("**", false)] {
+        let dir = custom_repo("very-large", &finish_rules(r#"["src/**"]"#, &line_rule(paths)));
+        write(&dir, "gen/dump.txt", "x\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "dump"]);
+        // Processes of their own, whose deadlines a busy machine cannot reach.
+        let state = scratch("very-large-state");
+        let hook = |event: &str, extra: Value| run_entry(&[event], &with(common(&dir, "s1", event), extra), &[], &state);
+        let stop = || hook("Stop", json!({ "stop_hook_active": false, "last_assistant_message": "Done." }));
+        assert_silent(&hook("SessionStart", json!({ "source": "startup" })), "start");
+        write(&dir, "gen/dump.txt", &"a line of the generated file\n".repeat(2_500_000));
+        write(&dir, "src/a.ts", "vi.mock('x');\n");
+        let first = stop();
+        assert!(first.code == Some(2) && first.stderr.contains("[tests]"), "{:?} {}", first.code, first.stderr);
+        assert_eq!(first.stderr.contains("[artifact]"), reads_lines, "{}", first.stderr);
+        write(&dir, "src/a.ts", "export const a = 3;\n");
+        let run = json!({ "tool_name": "Bash", "tool_input": { "command": "pnpm test" }, "tool_response": { "stdout": "ok", "stderr": "", "interrupted": false } });
+        assert_silent(&hook("PostToolUse", run), "the run");
+        let after_run = stop();
+        if reads_lines {
+            assert_silent(&after_run, "the run is known");
+        } else {
+            assert!(after_run.code == Some(0) && after_run.stdout.contains("lines of a very large change"), "{}", after_run.stdout);
+        }
+        write(&dir, "src/a.ts", "export const a = 4;\n");
+        let edited = stop();
+        assert!(edited.code == Some(2) && edited.stderr.contains("[tests]"), "{:?} {}", edited.code, edited.stderr);
+    }
+}
+
+/// A `git` that takes more than a second is waited for, by the hook that
+/// records a test run and by Stop alike.
+#[cfg(unix)]
+#[test]
+fn a_slow_git_leaves_the_finish_rules_on() {
+    let dir = custom_repo("slow-git", &finish_rules(r#"["src/**"]"#, ""));
+    let (state, bin) = (scratch("slow-git-state"), scratch("slow-git-bin"));
+    let path = std::env::var("PATH").unwrap();
+    let script = format!("#!/bin/sh\ncase \" $* \" in *' diff '*) sleep 1.3 ;; esac\nPATH='{path}' exec git \"$@\"\n");
+    crate::support::write_executable(&bin.join("git"), &script);
+    let slow = format!("{}:{path}", bin.display());
+    let env = [("RATCHET_DEADLINE_SCALE", "1"), ("PATH", slow.as_str())];
+    let hook = |event: &str, extra: Value, env: &[(&str, &str)]| run_entry(&[event], &with(common(&dir, "s1", event), extra), env, &state);
+    assert_silent(&hook("SessionStart", json!({ "source": "startup" }), &[]), "start");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let done = || json!({ "stop_hook_active": false, "last_assistant_message": "Done." });
+    let stopped = hook("Stop", done(), &env);
+    assert!(stopped.code == Some(2) && stopped.stderr.contains("[tests]"), "{:?} {}", stopped.code, stopped.stderr);
+    let run = json!({ "tool_name": "Bash", "tool_input": { "command": "pnpm test" }, "tool_response": { "stdout": "ok", "stderr": "", "interrupted": false } });
+    assert_silent(&hook("PostToolUse", run, &env), "the run");
+    assert_silent(&hook("Stop", done(), &env), "the run is known");
+}
+
+/// Windsurf has no event for the start of a session: its first prompt records
+/// where the session starts, so what changed after it is the session's, and
+/// what changed before is not. It says nothing and stops nothing.
+#[test]
+fn the_first_windsurf_prompt_starts_the_session() {
+    let dir = custom_repo("windsurf-start", &finish_rules(r#"["src/**"]"#, ""));
+    let state = state_of(&dir);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Windsurf, ..Default::default() };
+    let send = |event: &str, info: Value| {
+        let payload = json!({ "agent_action_name": event, "trajectory_id": "ws1", "cwd": dir, "tool_info": info });
+        ratchet_hook::handle_event(event, &serde_json::to_vec(&payload).unwrap(), &opts)
+    };
+    let prompt = || send("pre_user_prompt", json!({ "user_prompt": "Fix the bug" }));
+    assert_eq!(prompt(), HookOutput::silent());
+    let record = state::load_session(&state, "ws1").unwrap().record.unwrap();
+    assert!(!record.late);
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    assert_eq!(prompt(), HookOutput::silent());
+    assert_eq!(state::load_session(&state, "ws1").unwrap().record.unwrap(), record, "a later prompt changes nothing");
+
+    let push = || send("pre_run_command", json!({ "command_line": "git push", "cwd": dir }));
+    let held = push();
+    assert!(held.exit_code == 2 && held.stderr.contains("until it passes"), "{held:?}");
+    send("post_run_command", json!({ "command_line": "pnpm test", "cwd": dir, "exit_code": 0, "output": "ok" }));
+    assert_eq!(push(), HookOutput::silent());
 }

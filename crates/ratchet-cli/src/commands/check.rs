@@ -198,7 +198,7 @@ fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet) -> Vec
         let in_scope = if rule.scope.paths.is_empty() && rule.scope.exclude.is_empty() {
             true
         } else {
-            changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+            changes.files.iter().any(|f| artifact::scope_has_change(&rule.scope, f))
         };
         if !in_scope {
             continue;

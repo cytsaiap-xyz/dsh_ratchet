@@ -45,7 +45,7 @@ use crate::harness::json_store::{
     remove_json_file, strip_flat_entries, sync_json_file, target_path, FileMarkers,
 };
 use crate::paths;
-use crate::settings::{handlers_for, has_handler, hook_stamp, SyncReport};
+use crate::settings::{handlers_for, has_handler, hook_stamp, stop_timeout_secs, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_PATH: &str = ".github/hooks/ratchet.json";
@@ -154,7 +154,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
         out.push(("postToolUse", item("postToolUse", TOOL_TIMEOUT_SECS)));
     }
     if has(HookEventName::Stop, &[]) {
-        out.push(("agentStop", item("agentStop", STOP_TIMEOUT_SECS)));
+        out.push(("agentStop", item("agentStop", stop_timeout_secs(&specs, STOP_TIMEOUT_SECS))));
     }
     out
 }
