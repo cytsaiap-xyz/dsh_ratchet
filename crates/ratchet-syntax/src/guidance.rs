@@ -233,26 +233,15 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
             '`' => in_code = !in_code,
             '(' | '（' | '「' | '『' if !in_code => depth += 1,
             ')' | '）' | '」' | '』' if !in_code => depth = depth.saturating_sub(1),
-            // Japanese full stops need no space after them.
-            '。' | '！' | '？' if !in_code && depth == 0 => {
+            '.' | '!' | '?' | '。' | '！' | '？' if !in_code && depth == 0 => {
+                // Closing quotes, brackets and emphasis stay with the sentence.
                 let mut end = i + c.len_utf8();
                 while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b'*' | b'_') {
                     end += 1;
                 }
-                out.push((start, &line[start..end]));
-                while iter.peek().is_some_and(|(k, _)| *k < end) {
-                    iter.next();
-                }
-                start = end;
-            }
-            '.' | '!' | '?' if !in_code && depth == 0 => {
-                // Closing quotes, brackets and emphasis stay with the sentence.
-                let mut end = i + 1;
-                while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b'*' | b'_') {
-                    end += 1;
-                }
                 let at_end = end >= bytes.len() || bytes[end] == b' ' || bytes[end] == b'\t';
-                if !at_end || (c == '.' && ends_with_abbreviation(&line[start..i])) {
+                // Japanese full stops need no space after them.
+                if c.is_ascii() && (!at_end || (c == '.' && ends_with_abbreviation(&line[start..i]))) {
                     continue;
                 }
                 out.push((start, &line[start..end]));

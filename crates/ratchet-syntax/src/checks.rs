@@ -1437,18 +1437,21 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
     if rule.locked {
         line(String::from("locked: true"));
     }
+    // The scope of a freshness rule is its `when.changed`, written below.
+    if !matches!(rule.spec, RuleSpec::Freshness(_)) {
+        let mut entries = Vec::new();
+        if !rule.scope.paths.is_empty() {
+            entries.push(format!("paths: {}", flow_list(&rule.scope.paths)));
+        }
+        if !rule.scope.exclude.is_empty() {
+            entries.push(format!("exclude: {}", flow_list(&rule.scope.exclude)));
+        }
+        if !entries.is_empty() {
+            line(format!("scope: {}", flow_map(&entries)));
+        }
+    }
     match &rule.spec {
         RuleSpec::Action(action) => {
-            let mut scope_entries = Vec::new();
-            if !rule.scope.paths.is_empty() {
-                scope_entries.push(format!("paths: {}", flow_list(&rule.scope.paths)));
-            }
-            if !rule.scope.exclude.is_empty() {
-                scope_entries.push(format!("exclude: {}", flow_list(&rule.scope.exclude)));
-            }
-            if !scope_entries.is_empty() {
-                line(format!("scope: {}", flow_map(&scope_entries)));
-            }
             let m = &action.matcher;
             let mut entries = Vec::new();
             for (key, list) in [("program", &m.program), ("subcommand", &m.subcommand), ("flags", &m.flags)] {
@@ -1484,16 +1487,6 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
             }
         }
         RuleSpec::Artifact(check) => {
-            let mut entries = Vec::new();
-            if !rule.scope.paths.is_empty() {
-                entries.push(format!("paths: {}", flow_list(&rule.scope.paths)));
-            }
-            if !rule.scope.exclude.is_empty() {
-                entries.push(format!("exclude: {}", flow_list(&rule.scope.exclude)));
-            }
-            if !entries.is_empty() {
-                line(format!("scope: {}", flow_map(&entries)));
-            }
             let body = match check {
                 ArtifactCheck::Line(l) => format!("line: {}", flow_map(&[format!("pattern: {}", quoted(&l.pattern))])),
                 ArtifactCheck::Diff(d) => {
@@ -1802,11 +1795,7 @@ pub fn set_level(text: &str, id: &str, level: Level, reason: Option<&str>) -> Re
     };
 
     let (level_line, range) = locate(&lines, "level").ok_or_else(by_hand)?;
-    {
-        let line = &mut lines[level_line];
-        let offset = key_col;
-        line.replace_range(offset + range.start..offset + range.end, level.as_str());
-    }
+    lines[level_line].replace_range(key_col + range.start..key_col + range.end, level.as_str());
     let existing_reason = locate(&lines, "reason");
     match (reason, existing_reason) {
         (Some(reason), Some((k, range))) => {
