@@ -111,15 +111,8 @@ impl HarnessId {
     /// Parses `"all"` or a comma-separated list of harness names/aliases into
     /// a deduplicated list preserving input order.
     pub fn parse_list(s: &str) -> Result<Vec<HarnessId>> {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            bail!(
-                "empty harness list; expected `all` or a comma-separated list of: {}",
-                Self::ALL.iter().map(|h| h.as_str()).collect::<Vec<_>>().join(", ")
-            );
-        }
         let mut out = Vec::new();
-        for part in trimmed.split(',') {
+        for part in s.split(',') {
             let token = part.trim();
             if token.is_empty() {
                 continue;
@@ -359,16 +352,12 @@ struct WindsurfAdapter;
 struct Guarded<A>(A);
 
 impl<A: HarnessAdapter> Guarded<A> {
-    fn refuse(&self, root: &Path, rel: &str) -> Result<()> {
-        paths::refuse_link_out(root, rel)
-    }
-
     fn local(&self, root: &Path) -> Result<()> {
-        self.refuse(root, self.0.hooks_rel_path())
+        paths::refuse_link_out(root, self.0.hooks_rel_path())
     }
 
     fn shared(&self, root: &Path) -> Result<()> {
-        self.0.shared_hooks_rel_path().map_or(Ok(()), |rel| self.refuse(root, rel))
+        self.0.shared_hooks_rel_path().map_or(Ok(()), |rel| paths::refuse_link_out(root, rel))
     }
 }
 
@@ -419,19 +408,6 @@ impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
     fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
         self.shared(root)?;
         self.0.shared_hooks_differ(root, plan)
-    }
-    fn resync_preserving_mode(
-        &self,
-        root: &Path,
-        plan: &Plan,
-        bin: &Path,
-        state_dir: &Path,
-    ) -> Result<Option<SyncReport>> {
-        if self.has_shared_hooks(root) {
-            self.sync_shared(root, plan)
-        } else {
-            self.sync_in(root, plan, bin, state_dir).map(Some)
-        }
     }
 }
 
