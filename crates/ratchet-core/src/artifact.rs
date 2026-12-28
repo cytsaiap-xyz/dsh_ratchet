@@ -17,16 +17,6 @@ use crate::types::{
 /// Longest `Finding::observed` text of a line finding.
 const MAX_OBSERVED_BYTES: usize = 160;
 
-/// Compiles globs with `literal_separator(true)`; invalid globs are dropped
-/// (they match nothing).
-pub(crate) fn compile_globs(globs: &[String]) -> GlobSet {
-    GlobSet::compile_lossy(globs)
-}
-
-fn normalise(path: &str) -> &str {
-    strip_dot_slash(path)
-}
-
 /// A precompiled `Scope` matcher ready for repeated checks across many paths.
 #[derive(Debug, Clone)]
 pub struct ScopeMatcher {
@@ -38,8 +28,8 @@ pub struct ScopeMatcher {
 impl ScopeMatcher {
     pub fn new(paths: &[String], exclude: &[String]) -> ScopeMatcher {
         ScopeMatcher {
-            include: if paths.is_empty() { None } else { Some(compile_globs(paths)) },
-            exclude: compile_globs(exclude),
+            include: if paths.is_empty() { None } else { Some(GlobSet::compile_lossy(paths)) },
+            exclude: GlobSet::compile_lossy(exclude),
         }
     }
 
@@ -49,7 +39,7 @@ impl ScopeMatcher {
     }
 
     pub fn matches(&self, path: &str) -> bool {
-        let path = normalise(path);
+        let path = strip_dot_slash(path);
         self.include.as_ref().is_none_or(|set| set.is_match(path)) && !self.exclude.is_match(path)
     }
 }
@@ -62,7 +52,7 @@ impl ScopeMatcher {
 /// globs; use [`ScopeMatcher::from_scope`] when checking many files against
 /// the same scope.
 pub fn scope_matches(scope: &Scope, path: &str) -> bool {
-    let path = normalise(path);
+    let path = strip_dot_slash(path);
     let included = scope.paths.is_empty() || scope.paths.iter().any(|g| FastGlob::matches_pattern(g, path));
     included && !scope.exclude.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
@@ -70,7 +60,7 @@ pub fn scope_matches(scope: &Scope, path: &str) -> bool {
 /// True when `path` matches any of `globs` (same glob semantics as
 /// `scope_matches`; an empty list matches nothing).
 pub fn any_glob_matches(globs: &[String], path: &str) -> bool {
-    let path = normalise(path);
+    let path = strip_dot_slash(path);
     globs.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
 
@@ -305,6 +295,57 @@ enum CompiledCheck {
     Diff(DiffCheck),
 }
 
+/// The scope and check of a line or diff rule. `None` for another kind of
+/// check and for a pattern that does not compile.
+fn compile(rule: &Rule) -> Option<(ScopeMatcher, CompiledCheck)> {
+    let check = match rule.artifact()? {
+        ArtifactCheck::Line(check) => CompiledCheck::Line {
+            re: LineRegex::new(&check.pattern)?,
+            skip_comments: !pattern_targets_comments(&check.pattern),
+        },
+        ArtifactCheck::Diff(check) => CompiledCheck::Diff(check.clone()),
+        ArtifactCheck::Command(_) | ArtifactCheck::Unsupported { .. } => return None,
+    };
+    Some((ScopeMatcher::from_scope(&rule.scope), check))
+}
+
+/// Adds the findings of one compiled rule in `files` to `out`.
+fn evaluate_rule(
+    rule: &Rule,
+    scope: &ScopeMatcher,
+    check: &CompiledCheck,
+    files: &[FileChange],
+    all_ascii: impl Fn() -> bool,
+    out: &mut Vec<Finding>,
+) {
+    match check {
+        CompiledCheck::Line { re, skip_comments } => {
+            for file in files {
+                if file.binary || file.status == FileStatus::Deleted || !scope.matches(&file.path) {
+                    continue;
+                }
+                let hash = hash_comments(&file.path);
+                for line in file
+                    .lines
+                    .iter()
+                    .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text, &all_ascii))
+                {
+                    let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
+                    out.push(finding(rule, &file.path, Some(line.line), Some(observed), file.pre_session));
+                }
+            }
+        }
+        CompiledCheck::Diff(check) => {
+            for file in files {
+                for path in diff_hits(check, scope, file) {
+                    let observed = Some(file.status.as_str().to_owned());
+                    out.push(finding(rule, path, None, observed, file.pre_session));
+                }
+            }
+        }
+    }
+}
+
 struct CompiledArtifactRule {
     rule: Rule,
     scope: ScopeMatcher,
@@ -320,29 +361,10 @@ pub struct CompiledArtifactSet {
 impl CompiledArtifactSet {
     /// Compiles every supported artifact rule in `plan` once.
     pub fn new(plan: &Plan) -> CompiledArtifactSet {
-        let mut rules = Vec::new();
-        for rule in plan.rules_of(Kind::Artifact) {
-            let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
-            match rule.artifact() {
-                Some(ArtifactCheck::Line(check)) => {
-                    let Some(re) = LineRegex::new(&check.pattern) else { continue };
-                    let skip_comments = !pattern_targets_comments(&check.pattern);
-                    rules.push(CompiledArtifactRule {
-                        rule: rule.clone(),
-                        scope,
-                        check: CompiledCheck::Line { re, skip_comments },
-                    });
-                }
-                Some(ArtifactCheck::Diff(check)) => {
-                    rules.push(CompiledArtifactRule {
-                        rule: rule.clone(),
-                        scope,
-                        check: CompiledCheck::Diff(check.clone()),
-                    });
-                }
-                Some(ArtifactCheck::Command(_) | ArtifactCheck::Unsupported { .. }) | None => {}
-            }
-        }
+        let rules = plan
+            .rules_of(Kind::Artifact)
+            .filter_map(|rule| compile(rule).map(|(scope, check)| CompiledArtifactRule { rule: rule.clone(), scope, check }))
+            .collect();
         CompiledArtifactSet { rules }
     }
 
@@ -387,32 +409,7 @@ impl CompiledArtifactSet {
         let ascii = OnceCell::new();
         let all_ascii = || *ascii.get_or_init(|| all_lines_ascii(files));
         for entry in &self.rules {
-            match &entry.check {
-                CompiledCheck::Line { re, skip_comments } => {
-                    for file in files {
-                        if file.binary || file.status == FileStatus::Deleted || !entry.scope.matches(&file.path) {
-                            continue;
-                        }
-                        let hash = hash_comments(&file.path);
-                        for line in file
-                            .lines
-                            .iter()
-                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text, all_ascii))
-                        {
-                            let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
-                            out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
-                        }
-                    }
-                }
-                CompiledCheck::Diff(check) => {
-                    for file in files {
-                        for path in diff_hits(check, &entry.scope, file) {
-                            let observed = Some(file.status.as_str().to_owned());
-                            out.push(finding(&entry.rule, path, None, observed, file.pre_session));
-                        }
-                    }
-                }
-            }
+            evaluate_rule(&entry.rule, &entry.scope, &entry.check, files, all_ascii, &mut out);
         }
         sort_findings(&mut out);
         out
@@ -447,35 +444,8 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
     let ascii = OnceCell::new();
     let all_ascii = || *ascii.get_or_init(|| all_lines_ascii(&changes.files));
     for rule in plan.rules_of(Kind::Artifact) {
-        let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
-        match rule.artifact() {
-            Some(ArtifactCheck::Line(check)) => {
-                let Some(re) = LineRegex::new(&check.pattern) else { continue };
-                let skip_comments = !pattern_targets_comments(&check.pattern);
-                for file in &changes.files {
-                    if file.binary || file.status == FileStatus::Deleted || !scope.matches(&file.path) {
-                        continue;
-                    }
-                    let hash = hash_comments(&file.path);
-                    for line in file
-                        .lines
-                        .iter()
-                        .filter(|l| (!skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text, all_ascii))
-                    {
-                        let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
-                        out.push(finding(rule, &file.path, Some(line.line), Some(observed), file.pre_session));
-                    }
-                }
-            }
-            Some(ArtifactCheck::Diff(check)) => {
-                for file in &changes.files {
-                    for path in diff_hits(check, &scope, file) {
-                        let observed = Some(file.status.as_str().to_owned());
-                        out.push(finding(rule, path, None, observed, file.pre_session));
-                    }
-                }
-            }
-            Some(ArtifactCheck::Command(_) | ArtifactCheck::Unsupported { .. }) | None => {}
+        if let Some((scope, check)) = compile(rule) {
+            evaluate_rule(rule, &scope, &check, &changes.files, all_ascii, &mut out);
         }
     }
     sort_findings(&mut out);
