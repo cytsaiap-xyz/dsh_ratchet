@@ -1,6 +1,7 @@
 //! What a command writes or reads: the fixes of 0.4.0 to the paths the
 //! lexer takes from a command's words.
 
+use super::tests::find;
 use super::*;
 
 fn targets(line: &str) -> Vec<String> {
@@ -35,7 +36,7 @@ fn every_write_target_of_a_command_is_kept_past_the_sixty_fourth() {
     assert_eq!(trees(&format!("rm -rf {many} db")).len(), 65);
     // `tee` and redirects.
     let cmds = parse(&format!("echo x | tee {many} .env"));
-    assert!(find_cmd(&cmds, "tee").write_targets.iter().any(|t| t == ".env"));
+    assert!(find(&cmds, "tee").write_targets.iter().any(|t| t == ".env"));
     let redirects: String = names("o", 64).iter().map(|o| format!(" > {o}")).collect();
     let t = targets(&format!("echo x{redirects} > .env"));
     assert_eq!((t.len(), t.last().map(String::as_str)), (65, Some(".env")));
@@ -81,7 +82,7 @@ fn a_path_named_through_a_variable_is_kept_past_the_sixty_fourth_target() {
     // goes on a command of its own.
     let lexed = lex(&format!("F=.env; rm -f {} \"$F\"", names("f", 62).join(" ")));
     assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
-    assert!(find_cmd(&lexed.commands, "rm").write_targets.iter().any(|t| t == ".env"));
+    assert!(find(&lexed.commands, "rm").write_targets.iter().any(|t| t == ".env"));
     let redirects: String = names("o", 63).iter().map(|o| format!(" > {o}")).collect();
     let lexed = lex(&format!("F=.env; {{ echo; }}{redirects} > \"$F\""));
     assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
@@ -116,10 +117,6 @@ fn a_line_of_the_longest_length_keeps_its_last_target() {
     let t = &lexed.commands[0].write_targets;
     assert_eq!(t.len(), i + 1);
     assert_eq!(t.last().map(String::as_str), Some(".env"));
-}
-
-fn find_cmd<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
-    cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
 }
 
 #[test]
@@ -185,7 +182,7 @@ fn ln_and_install_into_an_existing_directory_write_the_file_they_make_there() {
     // From where the command runs.
     let mut cmds = parse("cd web && ln -s ../logo.png public");
     expand_copy_move_dir_targets(&mut cmds, |d| d == "web/public");
-    assert_eq!(find_cmd(&cmds, "ln").write_targets, ["public", "public/logo.png"]);
+    assert_eq!(find(&cmds, "ln").write_targets, ["public", "public/logo.png"]);
     // Not a directory on disk, `-T`, `install -d`, and ln's one operand:
     // as before.
     assert_eq!(expanded("install x.sql src/x.sql"), ["src/x.sql"]);
@@ -208,7 +205,7 @@ fn find_that_removes_from_where_it_runs_writes_that_directory() {
     assert_eq!(trees("find -L -delete"), ["."]);
     assert_eq!(trees("find .. -exec rm {} +"), [".."]);
     let cmds = parse("cd migrations && find . -type f -delete");
-    let f = find_cmd(&cmds, "find");
+    let f = find(&cmds, "find");
     assert_eq!((f.write_trees.clone(), f.dirs.clone()), (vec![".".to_owned()], vec!["migrations".to_owned()]));
     // Narrowed, or removing nothing: as before.
     assert_eq!(trees("find . -name '*.pyc' -delete"), none);

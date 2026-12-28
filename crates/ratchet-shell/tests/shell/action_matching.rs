@@ -253,24 +253,13 @@ fn pipe_propagates_through_script_wrappers() {
 
     // End-to-end with freshness::evidence_with_output: cargo output under sh -c '...' | tail -3 is recognized as Tail.
     let cargo_rule = Rule {
-        id: "tests-fresh".into(),
         kind: Kind::Freshness,
-        level: Level::Enforce,
-        from: Provenance { source: "SKILL.md".into(), quote: "q".into(), line: None },
-        scope: Scope::default(),
-        message: "m".into(),
-        fix: None,
         spec: RuleSpec::Freshness(FreshnessSpec {
             changed: vec!["src/**".into()],
             commands: vec!["cargo test".into()],
             ..FreshnessSpec::default()
         }),
-        tests: Fixtures::None,
-        demote_reason: None,
-        max_level: None,
-        fail_closed: false,
-        on_opaque: ratchet_core::types::OpaquePolicy::Allow,
-        locked: false,
+        ..rule("tests-fresh", ActionMatch::default())
     };
     let plan = Plan { version: 1, rules: vec![cargo_rule], source_hash: String::new(), replaces_personal: false };
     let changes = ChangeSet {

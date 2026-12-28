@@ -3,15 +3,8 @@
 //! substitutions, `((`, trims, deep groups), pipelines continued on the
 //! next line, and the commands a line keeps when it lists many.
 
+use super::tests::{has, programs};
 use super::*;
-
-fn programs(s: &str) -> Vec<String> {
-    parse(s).into_iter().map(|c| c.program).collect()
-}
-
-fn has(s: &str, program: &str) -> bool {
-    programs(s).iter().any(|p| p == program)
-}
 
 fn targets_of(s: &str, at: usize) -> Vec<String> {
     parse(s).get(at).map(|c| c.write_targets.clone()).unwrap_or_default()

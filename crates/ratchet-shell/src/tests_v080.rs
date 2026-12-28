@@ -1,10 +1,7 @@
 //! The parser fixes of 0.8.0.
 
+use super::tests::programs;
 use super::*;
-
-fn programs(s: &str) -> Vec<String> {
-    parse(s).into_iter().map(|c| c.program).collect()
-}
 
 #[test]
 fn a_quote_or_parenthesis_in_a_here_document_hides_no_command_after_the_substitution() {

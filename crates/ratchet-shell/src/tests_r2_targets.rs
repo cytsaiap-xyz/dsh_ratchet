@@ -1,6 +1,7 @@
 //! What a command writes or reads, and what a variable holds: the fixes
 //! made to the first 0.4.0 build after its review.
 
+use super::tests::programs;
 use super::*;
 
 fn targets(line: &str, program: &str) -> Vec<String> {
@@ -65,10 +66,6 @@ fn place(line: &str, program: &str) -> Vec<String> {
     let cmds = parse(line);
     let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
     c.dirs.clone()
-}
-
-fn programs(line: &str) -> Vec<String> {
-    parse(line).into_iter().map(|c| c.program).collect()
 }
 
 #[test]
