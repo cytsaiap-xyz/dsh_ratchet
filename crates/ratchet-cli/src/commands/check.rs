@@ -41,7 +41,6 @@ fn is_zero_sha(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'0')
 }
 
-/// Candidate base revisions, most specific first.
 /// The variables a CI system names the target branch of a change in.
 const TARGET_BRANCH_VARS: [&str; 3] =
     ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"];
@@ -67,6 +66,7 @@ fn tip_candidates(resolved: &str, explicit: Option<&str>) -> Vec<String> {
     out
 }
 
+/// Candidate base revisions, most specific first.
 fn base_candidates(explicit: Option<&str>) -> Vec<String> {
     if let Some(b) = explicit {
         return vec![b.to_string()];
@@ -742,26 +742,39 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
     };
     let rules = CompiledArtifactSet::new(&loaded.plan);
     let changes = git::staged_changes(root, &rules, deadline)?;
-    let mut findings = rules.evaluate_changes(&changes);
-    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
+    let findings = rules.evaluate_changes(&changes);
+    let doc = serde_json::json!({ "version": 1, "mode": "staged" });
+    report_local(root, &loaded.plan, &changes, findings, doc, "staged changes", "staged", json)
+}
+
+/// The end of a check of changes that are not committed: the command rules,
+/// then the report. `doc` is the start of the JSON document.
+#[allow(clippy::too_many_arguments)]
+fn report_local(
+    root: &Path,
+    plan: &Plan,
+    changes: &ChangeSet,
+    mut findings: Vec<Finding>,
+    mut doc: serde_json::Value,
+    header: &str,
+    changed: &str,
+    json: bool,
+) -> Result<i32> {
+    findings.extend(evaluate_command_checks(root, plan, changes));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
     let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
     let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
     if json {
-        let doc = serde_json::json!({
-            "version": 1,
-            "mode": "staged",
-            "files_changed": changes.files.len(),
-            "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
-            "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
-        });
+        doc["files_changed"] = changes.files.len().into();
+        doc["findings"] = findings.iter().map(finding_to_json).collect();
+        doc["summary"] = serde_json::json!({ "enforce": enforce, "warn": warn, "shadow": shadow });
         crate::style::out_json(&doc)?;
     } else {
         outln!(
-            "{} staged changes · {} · {} staged",
+            "{} {header} · {} · {} {changed}",
             style::bold("ratchet check:"),
-            plural(loaded.plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
+            plural(plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
             plural(changes.files.len(), "file", "files"),
         );
         print_findings(&findings, false);
@@ -785,36 +798,14 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
     // The lines of a file no line rule reads would only take up memory.
     let want_lines = |path: &str| rules.reads_lines_of(path);
     let changes = git::session_changes_by(root, &base, None, &|_| true, &want_lines, None, false, deadline)?;
-    let mut findings = if changes.files.is_empty() { Vec::new() } else { rules.evaluate_changes(&changes) };
-    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
-    ratchet_core::types::sort_findings(&mut findings);
-    let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
-    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
-    let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
-    if json {
-        let doc = serde_json::json!({
-            "version": 1,
-            "mode": "worktree",
-            "base": if base.is_empty() { None } else { Some(&base) },
-            "files_changed": changes.files.len(),
-            "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
-            "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
-        });
-        crate::style::out_json(&doc)?;
-    } else {
-        outln!(
-            "{} working tree against {} · {} · {} changed",
-            style::bold("ratchet check:"),
-            if base.is_empty() { "the empty tree" } else { short_rev(&base) },
-            plural(loaded.plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
-            plural(changes.files.len(), "file", "files"),
-        );
-        print_findings(&findings, false);
-        let enforce_s = plural(enforce, "finding", "findings");
-        let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
-        outln!("Result: {enforce_part} · {warn} warn · {shadow} shadow");
-    }
-    Ok(if enforce > 0 { EXIT_FINDINGS } else { EXIT_CLEAN })
+    let findings = if changes.files.is_empty() { Vec::new() } else { rules.evaluate_changes(&changes) };
+    let doc = serde_json::json!({
+        "version": 1,
+        "mode": "worktree",
+        "base": if base.is_empty() { None } else { Some(&base) },
+    });
+    let header = format!("working tree against {}", if base.is_empty() { "the empty tree" } else { short_rev(&base) });
+    report_local(root, &loaded.plan, &changes, findings, doc, &header, "changed", json)
 }
 
 #[cfg(test)]
