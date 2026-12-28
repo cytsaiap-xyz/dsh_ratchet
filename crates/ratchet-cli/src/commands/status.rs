@@ -27,6 +27,25 @@ pub(crate) struct Hits {
     pub last: Option<String>,
 }
 
+impl Hits {
+    /// `2 blocked · 1 warned`; empty without hits.
+    pub(crate) fn counts(&self) -> String {
+        [
+            (self.blocked, "blocked"),
+            (self.asked, "asked"),
+            (self.approved, "approved"),
+            (self.warned, "warned"),
+            (self.would_block, "would-block"),
+            (self.disputed, "disputed"),
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+}
+
 pub(crate) struct HarnessStatus {
     pub id: HarnessId,
     pub state: &'static str,
@@ -555,34 +574,13 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
             quiet += 1;
             continue;
         }
-        let mut parts = Vec::new();
-        if h.blocked > 0 {
-            parts.push(format!("{} blocked", h.blocked));
-        }
-        if h.asked > 0 {
-            parts.push(format!("{} asked", h.asked));
-        }
-        if h.approved > 0 {
-            parts.push(format!("{} approved", h.approved));
-        }
-        if h.warned > 0 {
-            parts.push(format!("{} warned", h.warned));
-        }
-        if h.would_block > 0 {
-            parts.push(format!("{} would-block", h.would_block));
-        }
-        if h.disputed > 0 {
-            parts.push(format!("{} disputed", h.disputed));
-        }
-        if parts.is_empty() {
-            parts.push("0 hits".to_string());
-        }
+        let counts = h.counts();
         let mut line = format!(
             "  {}  {}  {:9}  {}",
             style::styled_pad(&rule.id, id_w, style::bold),
             style::level_padded(rule.level, 7),
             rule.kind.as_str(),
-            parts.join(" · "),
+            if counts.is_empty() { "0 hits" } else { &counts },
         );
         let badge = personal_badge(loaded.origins.get(&rule.id), rule.locked);
         if !badge.is_empty() {

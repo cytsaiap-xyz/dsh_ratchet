@@ -106,25 +106,16 @@ pub(crate) fn promote_suggested(to: Option<&str>) -> Result<i32> {
     }
 
     let mut latest_plan = loaded.plan.clone();
-    let mut promoted_ids = Vec::new();
     for (id, from, target, _) in &candidates {
         let is_personal = loaded.origins.get(id).is_some_and(RuleOrigin::is_user);
         let (plan, file) = write_level(&root, id, *target, None)?;
         latest_plan = plan;
-        promoted_ids.push(id.clone());
         let scope_note = if is_personal {
             "personal guidance file"
         } else {
             "an ordinary diff to commit"
         };
         outln!("{id}: {} -> {} in {} ({scope_note}).", from.as_str(), target.as_str(), file);
-    }
-    if promoted_ids.iter().any(|id| overrides.wrong.contains(id)) {
-        state::update_overrides(&state_dir, |o| {
-            for id in &promoted_ids {
-                o.wrong.remove(id);
-            }
-        })?;
     }
     sync_preserving_mode(&root, &latest_plan, &targets(&root, None)?, false)?;
     outln!("Promoted {}.", plural(candidates.len(), "suggested check", "suggested checks"));
