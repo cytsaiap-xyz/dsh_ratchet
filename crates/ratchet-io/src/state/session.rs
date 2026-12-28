@@ -274,10 +274,6 @@ pub fn prune_sessions(state_dir: &Path, max_age_days: u64) -> Result<usize> {
     Ok(removed)
 }
 
-// ---------------------------------------------------------------------------
-// Unified once-per-session deferral notices
-// ---------------------------------------------------------------------------
-
 /// Once-per-session deferral notices tracked in `sessions/<id>.jsonl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionNoticeKind {

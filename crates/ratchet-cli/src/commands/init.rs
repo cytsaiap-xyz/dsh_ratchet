@@ -367,6 +367,27 @@ fn render_prose_preview(left: &[LeftAsProse]) -> String {
     out
 }
 
+/// `ratchet init` where the rules are there already: the hooks and the files
+/// `opts` asks for.
+fn install_for_existing_rules(root: &Path, det: &DetectedHarnesses, opts: &InitOptions<'_>) -> Result<i32> {
+    if opts.dry_run {
+        outln!("Dry run: no files written.");
+        return Ok(0);
+    }
+    if !opts.no_hooks {
+        let effective = load(root)?;
+        outln!("Harnesses: {}", det.describe());
+        sync_now(root, &effective.plan, &det.targets(), opts.bin, false)?;
+    }
+    if opts.git_hook {
+        git_hook_install(root, false)?;
+    }
+    if opts.ci {
+        ci_init_in(root, false, true)?;
+    }
+    Ok(0)
+}
+
 pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
     let root = find_root()?;
     let det = resolve_targets(&root, opts.harness)?;
@@ -395,22 +416,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             format!("rule blocks in {}", files.into_iter().collect::<Vec<_>>().join(", "))
         };
         outln!("Found {} ({}); proposals skipped.", found, plural(repo_ids.len(), "check", "checks"));
-        if opts.dry_run {
-            outln!("Dry run: no files written.");
-            return Ok(0);
-        }
-        if !opts.no_hooks {
-            let effective = load(&root)?;
-            outln!("Harnesses: {}", det.describe());
-            sync_now(&root, &effective.plan, &det.targets(), opts.bin, false)?;
-        }
-        if opts.git_hook {
-            git_hook_install(&root, false)?;
-        }
-        if opts.ci {
-            ci_init_in(&root, false, false, true)?;
-        }
-        return Ok(0);
+        return install_for_existing_rules(&root, &det, &opts);
     }
 
     let existing_ids = repo_ids;
@@ -422,10 +428,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             sentences.extend(guidance::split_sentences(&f.path, &text));
         }
     }
-    let need_migrations = sentences
-        .iter()
-        .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
-    let tc = detect_toolchain_fast(&root, need_migrations);
+    let tc = detect_toolchain_fast(&root, &sentences);
     let mut proposed = catalogue::propose(&sentences, &tc);
 
     // A template whose own fixtures do not hold is a bug: never write it.
@@ -452,22 +455,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             "No new checks found to merge ({} already configured).",
             plural(existing_ids.len(), "check", "checks")
         );
-        if opts.dry_run {
-            outln!("Dry run: no files written.");
-            return Ok(0);
-        }
-        if !opts.no_hooks {
-            let effective = load(&root)?;
-            outln!("Harnesses: {}", det.describe());
-            sync_now(&root, &effective.plan, &det.targets(), opts.bin, false)?;
-        }
-        if opts.git_hook {
-            git_hook_install(&root, false)?;
-        }
-        if opts.ci {
-            ci_init_in(&root, false, false, true)?;
-        }
-        return Ok(0);
+        return install_for_existing_rules(&root, &det, &opts);
     }
 
     // Zero-friction fallback on fresh repos with no matching prose rules.
@@ -644,7 +632,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
         git_hook_install(&root, false)?;
     }
     if opts.ci {
-        ci_init_in(&root, false, false, true)?;
+        ci_init_in(&root, false, true)?;
     }
     outln!("{}", style::dim(level_guidance_line(starting_level)));
     Ok(0)
@@ -692,7 +680,7 @@ mod tests {
         let p = catalogue::propose(&sentences, &tc);
         let selected = vec![true; p.proposals.len()];
         let claude_det = DetectedHarnesses {
-            reasons: BTreeMap::from([(HarnessId::Claude, vec![".claude/"])]),
+            reasons: BTreeMap::from([(HarnessId::Claude, vec![".claude/".to_string()])]),
         };
         let screen = render_screen(
             &files,
@@ -732,7 +720,7 @@ Harnesses: claude (.claude/)
         );
 
         let agy_det = DetectedHarnesses {
-            reasons: BTreeMap::from([(HarnessId::Antigravity, vec![".agents/"])]),
+            reasons: BTreeMap::from([(HarnessId::Antigravity, vec![".agents/".to_string()])]),
         };
         let agy_screen = render_screen(
             &files,

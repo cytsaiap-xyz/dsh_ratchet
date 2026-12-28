@@ -502,6 +502,21 @@ fn entry_meta(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
     }
 }
 
+/// Stamps a guidance file and lists it, as skipped when it is too large.
+fn record_found(
+    rel: String,
+    meta: &std::fs::Metadata,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    record_stamp(stamps, &rel, plan::stamp_from_meta(meta));
+    if meta.len() > MAX_SKILL_BYTES {
+        out.skipped.push((rel, too_large(meta.len())));
+    } else {
+        out.files.push(rel);
+    }
+}
+
 fn record_file(
     entry: &std::fs::DirEntry,
     path: String,
@@ -509,14 +524,7 @@ fn record_file(
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     if let Ok(meta) = entry_meta(entry) {
-        if let Some(map) = stamps.as_deref_mut() {
-            map.insert(path.clone(), plan::stamp_from_meta(&meta));
-        }
-        if meta.len() > MAX_SKILL_BYTES {
-            out.skipped.push((path, too_large(meta.len())));
-        } else {
-            out.files.push(path);
-        }
+        record_found(path, &meta, out, stamps);
     }
 }
 
@@ -527,14 +535,7 @@ fn record_direct_file(
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     match place(root, rel) {
-        Place::Found(meta) if meta.is_file() => {
-            record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
-            if meta.len() > MAX_SKILL_BYTES {
-                out.skipped.push((rel.to_owned(), too_large(meta.len())));
-            } else {
-                out.files.push(rel.to_owned());
-            }
-        }
+        Place::Found(meta) if meta.is_file() => record_found(rel.to_owned(), &meta, out, stamps),
         other => record_absent(root, rel, &other, out, stamps),
     }
 }
@@ -969,12 +970,7 @@ fn discover_inner(
                 walk_guides(root, dir, &|name| has_suffix(name, suffixes), 0, threads, &mut out, &mut stamps);
             }
             Place::Found(meta) if dir == ".clinerules" && meta.is_file() => {
-                record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
-                if meta.len() > MAX_SKILL_BYTES {
-                    out.skipped.push((dir.to_owned(), too_large(meta.len())));
-                } else {
-                    out.files.push(dir.to_owned());
-                }
+                record_found(dir.to_owned(), &meta, &mut out, &mut stamps);
             }
             other => record_absent(root, dir, &other, &mut out, &mut stamps),
         }

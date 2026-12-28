@@ -9,7 +9,7 @@ use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, MAX_SKILL_DEPTH, SKILL_FIL
 use ratchet_io::{paths, plan as plan_io, skills};
 
 use super::baseline::Baseline;
-use super::{LintFile, LintInput, LintOptions, PARALLEL_FILE_THRESHOLD};
+use super::{par_map, LintFile, LintInput, LintOptions};
 
 pub(super) fn tree_names(file: &SkillFile, text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -516,7 +516,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
         found
     };
 
-    let load_one = |(abs, given, explicit, known_root): &(PathBuf, String, bool, Option<PathBuf>)| -> Result<Option<LintFile>, (String, String, bool)> {
+    let load_one = |(abs, given, explicit, known_root): &(PathBuf, String, bool, Option<PathBuf>)| -> Result<LintFile, (String, String, bool)> {
         let text = match read_guidance(abs) {
             Ok(text) => text,
             Err(why) => return Err((given.clone(), why, *explicit)),
@@ -532,47 +532,13 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             (Some(rel), Some(_)) if root == cwd_root => rel.clone(),
             _ => given.clone(),
         };
-        Ok(Some(LintFile::new(&display, &text, root, rel)))
+        Ok(LintFile::new(&display, &text, root, rel))
     };
 
     let mut input = LintInput { whole_repo: options.paths.is_empty(), ..LintInput::default() };
-    let outcomes: Vec<Result<Option<LintFile>, (String, String, bool)>> = if unique.len() >= PARALLEL_FILE_THRESHOLD {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(unique.len());
-        let next_idx = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let items = &unique;
-                    let next_idx = &next_idx;
-                    s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(item) = items.get(idx) else { break };
-                            local.push(load_one(item));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            let mut all = Vec::with_capacity(unique.len());
-            for h in handles {
-                all.extend(h.join().expect("collect worker panicked"));
-            }
-            all
-        })
-    } else {
-        unique.iter().map(load_one).collect()
-    };
-
-    for outcome in outcomes {
+    for outcome in par_map(unique, |item| load_one(&item)) {
         match outcome {
-            Ok(Some(lf)) => input.files.push(lf),
-            Ok(None) => {}
+            Ok(lf) => input.files.push(lf),
             Err((given, why, true)) => return Err(anyhow!("{given}: {why}")),
             Err((given, why, false)) => crate::style::errln!("ratchet lint: {given} is not linted: {why}"),
         }

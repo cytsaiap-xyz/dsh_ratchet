@@ -250,7 +250,6 @@ dependencies = [
  "ratchet-io",
  "ratchet-rules-core",
  "ratchet-shell",
- "ratchet-syntax",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -287,8 +286,6 @@ version = "0.8.2"
 dependencies = [
  "ratchet-rules-core",
  "regex",
- "serde",
- "serde_json",
  "serde_yaml_ng",
  "sha2",
  "thiserror",

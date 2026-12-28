@@ -1287,24 +1287,22 @@ const SYMBOL_PROHIBITION_WORDS: &[&str] = &[
 ];
 
 /// Well-known standard runtime / CI / Ratchet environment variables that never
-/// need to appear in `.env.example`.
+/// need to appear in `.env.example`. One word (`PATH`) is not taken for a
+/// variable in the first place (`is_env_var_name`).
 const STANDARD_ENV_VARS: &[&str] = &[
-    "PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "PWD", "OLDPWD", "TMPDIR", "EDITOR", "VISUAL",
-    "CI", "DEBUG", "VERBOSE", "TZ", "PORT", "HOST", "HOSTNAME",
-    "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NPM_TOKEN", "PNPM_HOME",
-    "RUST_LOG", "RUST_BACKTRACE", "RUSTFLAGS", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_MANIFEST_DIR",
-    "GOPATH", "GOROOT", "GOBIN", "CGO_ENABLED", "GOOS", "GOARCH",
-    "PYTHONPATH", "VIRTUAL_ENV", "PIP_INDEX_URL", "UV_CACHE_DIR",
+    "LC_ALL", "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NPM_TOKEN", "PNPM_HOME",
+    "RUST_LOG", "RUST_BACKTRACE", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_MANIFEST_DIR",
+    "CGO_ENABLED", "VIRTUAL_ENV", "PIP_INDEX_URL", "UV_CACHE_DIR",
     "JAVA_HOME", "ANDROID_HOME", "GRADLE_HOME",
     "GITHUB_ACTIONS", "GITHUB_TOKEN", "GITHUB_WORKSPACE", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REPOSITORY",
     "GITHUB_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
-    "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "VERCEL", "VERCEL_ENV", "VERCEL_URL", "NETLIFY",
+    "GITLAB_CI", "VERCEL_ENV", "VERCEL_URL",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
     "GOOGLE_APPLICATION_CREDENTIALS", "GCP_PROJECT",
     "DOCKER_HOST", "DOCKER_BUILDKIT", "COMPOSE_PROJECT_NAME",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
-    "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "COLORTERM",
+    "NO_COLOR", "FORCE_COLOR",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
     "RATCHET_STATE_DIR", "RATCHET_BIN", "RATCHET_VERSION", "RATCHET_MODEL", "RATCHET_LOG",
     "RATCHET_SLOW_HOOK_MS", "RATCHET_DEADLINE_SCALE", "RATCHET_CONFIG_DIR",
@@ -1314,7 +1312,7 @@ const STANDARD_ENV_VARS: &[&str] = &[
 /// Non-env ALL_CAPS tokens (HTTP statuses, SQL terms, encoding names, exit codes).
 const NON_ENV_ALL_CAPS: &[&str] = &[
     "NOT_FOUND", "BAD_REQUEST", "INTERNAL_SERVER_ERROR", "TOO_MANY_REQUESTS", "SERVICE_UNAVAILABLE",
-    "METHOD_NOT_ALLOWED", "NO_CONTENT", "PRIMARY_KEY", "FOREIGN_KEY", "UTF_8", "ISO_8601", "SHA_256",
+    "METHOD_NOT_ALLOWED", "NO_CONTENT", "PRIMARY_KEY", "FOREIGN_KEY",
     "HTTP_OK", "HTTP_STATUS", "EXIT_SUCCESS", "EXIT_FAILURE", "EXIT_CLEAN", "EXIT_PROBLEMS",
 ];
 
@@ -1356,10 +1354,10 @@ fn prohibited_symbol_context(line: &str, at: usize) -> bool {
         .any(|w| SYMBOL_PROHIBITION_WORDS.contains(&w))
 }
 
-/// Extracts `(search_ident, display_ident)` when `span` looks like a concrete
+/// The identifier to look for when `span` looks like a concrete
 /// source-code symbol (`createBillingClient()`, `useAuthSession`, `parse_config`,
 /// `BillingClient`, `BillingService::create_client()`).
-fn extract_symbol_candidate(span: &str) -> Option<(&str, &str)> {
+fn extract_symbol_candidate(span: &str) -> Option<&str> {
     let raw = span.trim().trim_end_matches(['.', ',', ';', ':']);
     if raw.is_empty() || raw.contains(['/', '\\']) {
         return None;
@@ -1423,13 +1421,8 @@ fn extract_symbol_candidate(span: &str) -> Option<(&str, &str)> {
             .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
         && !COMMON_PASCAL_TYPES.contains(&ident);
 
-    if is_camel || is_snake || is_multi_pascal {
-        return Some((ident, ident));
-    }
-    if is_call && has_lower && !COMMON_CALL_NAMES.contains(&ident) {
-        return Some((ident, ident));
-    }
-    None
+    let is_named_call = is_call && has_lower && !COMMON_CALL_NAMES.contains(&ident);
+    (is_camel || is_snake || is_multi_pascal || is_named_call).then_some(ident)
 }
 
 /// Fast word-boundary identifier lookup in a source file.
@@ -1519,9 +1512,7 @@ fn extract_env_var_candidate(span: &str) -> Option<(&str, bool)> {
 fn line_has_env_context(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains(".env")
-        || lower.contains("process.env")
         || lower.contains("std::env")
-        || lower.contains("os.environ")
         || lower.contains("os.getenv")
         || lower.contains("dotenv")
         || lower.contains("env-var")
@@ -1823,7 +1814,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                     {
                         continue;
                     }
-                    let Some((search_ident, display_ident)) = extract_symbol_candidate(span) else {
+                    let Some(ident) = extract_symbol_candidate(span) else {
                         continue;
                     };
                     let symbol = at..at + span.len();
@@ -1839,7 +1830,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                     // stale, whichever of them the sentence meant.
                     let found_any = loaded
                         .iter()
-                        .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, search_ident)));
+                        .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, ident)));
                     if !found_any {
                         let lead = span.len() - span.trim_start().len();
                         let pos = Pos::new(line.line, col_at(&line.text, at + lead));
@@ -1848,7 +1839,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                                 Code::W103,
                                 &file.file.path,
                                 pos,
-                                format!("symbol `{display_ident}` not found in `{nearest_file}`"),
+                                format!("symbol `{ident}` not found in `{nearest_file}`"),
                             )
                             .with_hint(format!("update the symbol name or check `{nearest_file}`")),
                         );

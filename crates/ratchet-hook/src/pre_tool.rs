@@ -78,14 +78,6 @@ fn is_gated_level(level: Level) -> bool {
     matches!(level, Level::Enforce | Level::Ask)
 }
 
-fn is_enforce_level(level: Level) -> bool {
-    level == Level::Enforce
-}
-
-fn is_ask_level(level: Level) -> bool {
-    level == Level::Ask
-}
-
 /// Ordered, deduplicated findings matching `predicate` for one `PreToolUse`
 /// call (matching `action::decide_command_action`'s primary finding selection).
 ///
@@ -107,6 +99,17 @@ fn ordered_level_findings<'a>(
     selected.sort_unstable_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
     selected.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
     selected
+}
+
+/// Records that the agent took another way after a deny of this kind of call.
+fn record_self_correction(ctx: &Ctx<'_>, session_id: &str, tool_kind: &str, session: &mut SessionState) {
+    session.mark_self_corrected(tool_kind);
+    let _ = state::append_session(
+        ctx.state_dir,
+        session_id,
+        &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
+    );
+    state::clear_pending_deny_if_empty(ctx.state_dir, session_id, session);
 }
 
 /// Zero-alloc borrow of the raw `tool_input` JSON slice directly from `raw_stdin`.
@@ -672,7 +675,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
         Decision::Deny { reason } => {
             let mut final_reason = reason;
             if !ctx.quiet {
-                let enforce = ordered_level_findings(&findings, &commands, is_enforce_level);
+                let enforce = ordered_level_findings(&findings, &commands, |level| level == Level::Enforce);
                 let ts = state::now_secs();
                 let mut primary_attempt = 1u32;
                 for (idx, f) in enforce.iter().enumerate() {
@@ -705,7 +708,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
             if supports_native_ask(ctx.harness) {
                 HookOutput::ask(&render::truncate_bytes(&reason, DENY_MAX_BYTES))
             } else {
-                let ask = ordered_level_findings(&findings, &commands, is_ask_level);
+                let ask = ordered_level_findings(&findings, &commands, |level| level == Level::Ask);
                 let fallback = render::render_ask_fallback_all(&ask);
                 HookOutput::deny(&render::truncate_bytes(&fallback, DENY_MAX_BYTES))
             }
@@ -722,26 +725,14 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.to_owned() });
             }
             if approval_lines.is_empty() && session.has_pending_correction(tool_kind) {
-                session.mark_self_corrected(tool_kind);
-                let _ = state::append_session(
-                    ctx.state_dir,
-                    session_id,
-                    &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
-                );
-                state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
+                record_self_correction(ctx, session_id, tool_kind, &mut session);
             }
             approval_lines.append(&mut lines);
             user_output(ctx, session_id, approval_lines)
         }
         Decision::Allow => {
             if !ctx.quiet && approval_lines.is_empty() && session.has_pending_correction(tool_kind) {
-                session.mark_self_corrected(tool_kind);
-                let _ = state::append_session(
-                    ctx.state_dir,
-                    session_id,
-                    &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
-                );
-                state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
+                record_self_correction(ctx, session_id, tool_kind, &mut session);
             }
             user_output(ctx, session_id, approval_lines)
         }

@@ -331,9 +331,6 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan, hook_record
     let Ok(raw) = std::fs::read(&stream_path) else {
         return BTreeMap::new();
     };
-    if raw.is_empty() {
-        return BTreeMap::new();
-    }
 
     // First pass: collect tool call IDs explicitly denied by a hook vs.
     // confirmed executed across Claude/Amp, Gemini, and Copilot stream formats.

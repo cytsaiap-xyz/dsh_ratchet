@@ -10,15 +10,11 @@ use ratchet_io::{paths, plan as plan_io};
 use ratchet_syntax::{guidance, skill};
 
 use crate::catalogue;
-use crate::detect::{self, Language, Toolchain};
+use crate::detect::{self, Toolchain};
 
 use super::prose::{col_at, find_absolute, mask_code};
 use super::rules::{fence_marker, visible_prose, Visible};
 use super::{InputErrors, LintFile, LintInput, LintReport};
-
-// ---------------------------------------------------------------------------
-// Deterministic `ratchet lint --fix`
-// ---------------------------------------------------------------------------
 
 /// Result of applying strictly deterministic, zero-mangle lint fixes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -298,16 +294,10 @@ pub fn apply_safe_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
             file_details.push((open_idx, detail));
         }
 
-        if file_details.is_empty() {
-            continue;
-        }
         let mut updated = String::with_capacity(original.len());
         for (content, eol) in &lines {
             updated.push_str(content);
             updated.push_str(eol);
-        }
-        if updated == original {
-            continue;
         }
         if !dry_run {
             ratchet_io::state::write_through_link(&abs_path, updated.as_bytes())
@@ -447,14 +437,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
                 .entry(r.clone())
                 .or_insert_with(|| detect::detect_toolchain(r))
                 .clone(),
-            None => Toolchain {
-                package_manager: None,
-                lockfile: None,
-                test_command: None,
-                test_runner: None,
-                language: Language::Unknown,
-                migration_dirs: Vec::new(),
-            },
+            None => Toolchain::default(),
         };
         let sidecar: Vec<Rule> = match &root {
             Some(r) => sidecars

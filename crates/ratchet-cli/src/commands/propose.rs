@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{bail, Context, Result};
 use ratchet_core::skill::SkillFile;
@@ -84,7 +84,7 @@ impl<'a> WholeClaims<'a> {
 /// `ratchet propose --prompt | claude -p | ratchet propose --stdin`
 fn propose_prompt(root: &Path) -> Result<i32> {
     let guidance_files = discover_audit_guidance(root);
-    let tc = detect_toolchain_fast(root, false);
+    let tc = detect_toolchain_fast(root, &[]);
 
     // Collect existing rule IDs and verbatim quotes from checks.yaml + inline blocks.
     let mut existing_ids: BTreeSet<String> = BTreeSet::new();
@@ -347,19 +347,7 @@ fn parse_candidate_rules(input_label: &str, text: &str) -> (Vec<Rule>, Vec<(Stri
 }
 
 fn is_safe_repo_rel_path(rel: &str) -> bool {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return false;
-    }
-    for comp in p.components() {
-        match comp {
-            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
+    Path::new(rel).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 pub(crate) fn propose(opts: ProposeOptions<'_>) -> Result<i32> {

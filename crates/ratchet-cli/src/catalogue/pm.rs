@@ -9,6 +9,9 @@ use super::{compile_re, contains_ascii_ci};
 
 pub(super) type ManagerRules = (Vec<&'static str>, Vec<(&'static str, &'static str)>);
 
+// 「`pnpm` 以外」: every manager but this one.
+static JA_IGAI: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^(?:`|\s|コマンド|など|等)*以外"));
+
 pub(super) fn pm_banned_re(pm: &str) -> Option<&'static BytesRegex> {
     static PNPM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(npm|npx|yarn)\b"));
     static YARN: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(npm|npx|pnpm)\b"));
@@ -200,9 +203,6 @@ pub(super) fn pm_negated_in_sentence(text: &str, pm: &str) -> bool {
     static JA_EXCL: LazyLock<BytesRegex> = LazyLock::new(|| {
         compile_re(r"^(?:`|\s|コマンド|など|等)*(?:ではなく|じゃなく|の代わりに)")
     });
-    static JA_IGAI: LazyLock<BytesRegex> = LazyLock::new(|| {
-        compile_re(r"^(?:`|\s|コマンド|など|等)*以外")
-    });
     const CROSSES_PRED: &[&str] = &[
         "使う", "使い", "使用す", "使用し", "利用す", "利用し", "採用", "統一", "ではなく", "じゃなく", "代わり",
         "場合", "とき", "時は", "なら",
@@ -250,9 +250,6 @@ pub(super) fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
         compile_re(r"(?:ではなく|じゃなく|ではなくて|の代わりに|じゃなくて)(?:、|,|\s|`|\*|_)*$")
     });
     // 「pnpm 以外は使用禁止」「pnpm 以外は使わない」.
-    static JA_IGAI: LazyLock<BytesRegex> = LazyLock::new(|| {
-        compile_re(r"^(?:`|\s|コマンド|など|等)*以外")
-    });
     let Some(own_re) = pm_own_re(pm) else { return false };
     if pm_negated_in_sentence(text, pm) {
         return false;

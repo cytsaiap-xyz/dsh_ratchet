@@ -2,13 +2,13 @@
 //! what a command writes: driven with JSON payloads against temporary git
 //! repos, under the default `on_opaque` policy.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use ratchet_core::types::{HookEventName, HookOutput};
-use serde_json::{json, Value};
+use ratchet_core::types::HookOutput;
 
-use crate::support::{git, scratch, write};
+use crate::shell::{bash, deny_reason};
+use crate::support::committed;
 
 const CHECKS: &str = r#"ratchet: 1
 checks:
@@ -41,39 +41,12 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn repo_with(name: &str, checks: &str) -> PathBuf {
-    let dir = scratch(name);
-    git(&dir, &["init", "-q", "-b", "main"]);
-    write(&dir, ".ratchet/checks.yaml", checks);
-    write(&dir, "AGENTS.md", AGENTS);
-    write(&dir, "migrations/001.sql", "create table a (id int);\n");
-    write(&dir, "src/a.ts", "export const a = 1;\n");
-    git(&dir, &["add", "."]);
-    git(&dir, &["commit", "-qm", "base"]);
-    dir
-}
-
-fn bash(dir: &Path, command: &str) -> HookOutput {
-    let id = format!("toolu_{}", crate::support::next());
-    let payload = json!({
-        "session_id": "s1",
-        "transcript_path": "/nowhere/transcript.jsonl",
-        "cwd": dir.to_str().unwrap(),
-        "permission_mode": "default",
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": command },
-        "tool_use_id": id,
-    });
-    ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), None)
-}
-
-/// The reason of a deny; panics on anything else.
-fn deny_reason(out: &HookOutput, command: &str) -> String {
-    assert_eq!(out.exit_code, 0, "{command}: a deny is JSON on exit 0");
-    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("{command}: no deny JSON: {out:?}"));
-    let h = &v["hookSpecificOutput"];
-    assert_eq!(h["permissionDecision"], "deny", "{command}");
-    h["permissionDecisionReason"].as_str().unwrap().to_owned()
+    committed(name, &[
+        (".ratchet/checks.yaml", checks),
+        ("AGENTS.md", AGENTS),
+        ("migrations/001.sql", "create table a (id int);\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+    ])
 }
 
 fn files(n: usize) -> String {
@@ -223,13 +196,12 @@ fn a_link_that_0_3_0_resolved_is_still_resolved_on_a_command_with_many_targets()
             format!("{{ echo x; }}{redirects} > alias"),
         ];
         if strict {
-            // A path named through a variable past the 64th makes the line
-            // opaque, as in 0.3.0.
+            // And one named through a variable.
             commands.push(format!("F=alias; rm -f {} \"$F\"", files(63)));
         }
         for command in commands {
             let reason = deny_reason(&bash(&dir, &command), &command);
-            assert!(reason.contains("no-env-writes") || reason.contains("CarryLimit"), "{command}: {reason}");
+            assert!(reason.contains("no-env-writes"), "{command}: {reason}");
         }
     }
 }

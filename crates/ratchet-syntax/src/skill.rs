@@ -744,6 +744,20 @@ struct Shape {
     tests: Fixtures,
 }
 
+/// The value of a yes/no key, `false` when absent; `expected` is how the error
+/// names the two words.
+fn yes_no(file: &str, block: &Block, key: &str, expected: &str, errors: &mut Vec<Diagnostic>) -> bool {
+    let Some(entry) = block.first(key) else { return false };
+    match entry.value.as_str() {
+        "yes" | "true" => true,
+        "no" | "false" => false,
+        other => {
+            errors.push(e001(file, entry.value_pos, format!("`{key}` must be {expected}, found `{}`", clip(other, 40))));
+            false
+        }
+    }
+}
+
 fn examples_of(block: &Block) -> Vec<Example> {
     block
         .entries
@@ -986,19 +1000,8 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     if changed.is_empty() {
         changed.push(String::from("**"));
     }
-    let yes_no = |key: &str, errors: &mut Vec<Diagnostic>| match block.first(key) {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "yes" | "true" => true,
-            "no" | "false" => false,
-            other => {
-                errors.push(e001(file, entry.value_pos, format!("`{key}` must be `yes` or `no`, found `{}`", clip(other, 40))));
-                false
-            }
-        },
-    };
-    let accept_scoped = yes_no("scoped", errors);
-    let capture_exit = yes_no("capture_exit", errors);
+    let accept_scoped = yes_no(file, block, "scoped", "`yes` or `no`", errors);
+    let capture_exit = yes_no(file, block, "capture_exit", "`yes` or `no`", errors);
     let max_blocks = match block.first("max_blocks") {
         None => None,
         Some(entry) => match entry.value.parse::<u8>() {
@@ -1145,36 +1148,8 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
             }
         },
     };
-    let fail_closed = match block.first("fail_closed") {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "true" | "yes" => true,
-            "false" | "no" => false,
-            other => {
-                errors.push(e001(
-                    path,
-                    entry.value_pos,
-                    format!("`fail_closed` must be `true` or `false`, found `{}`", clip(other, 40)),
-                ));
-                false
-            }
-        },
-    };
-    let locked = match block.first("locked") {
-        None => false,
-        Some(entry) => match entry.value.as_str() {
-            "true" | "yes" => true,
-            "false" | "no" => false,
-            other => {
-                errors.push(e001(
-                    path,
-                    entry.value_pos,
-                    format!("`locked` must be `true` or `false`, found `{}`", clip(other, 40)),
-                ));
-                false
-            }
-        },
-    };
+    let fail_closed = yes_no(path, block, "fail_closed", "`true` or `false`", &mut errors);
+    let locked = yes_no(path, block, "locked", "`true` or `false`", &mut errors);
     let examples = examples_of(block);
 
     let shape = match when {
@@ -1654,6 +1629,23 @@ fn push_kv(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
+/// `push_kv` for a value that may not fit on one line: `None` when it does not.
+fn push_scalar(out: &mut String, key: &str, value: &str) -> Option<()> {
+    shorthand_scalar_safe(value).then(|| push_kv(out, key, value))
+}
+
+/// Writes a comma-separated list, and nothing for an empty one. `None` when an
+/// item does not survive the splitting.
+fn push_list(out: &mut String, key: &str, items: &[String]) -> Option<()> {
+    if !items.iter().all(|item| list_item_safe(item)) {
+        return None;
+    }
+    if !items.is_empty() {
+        push_kv(out, key, &items.join(", "));
+    }
+    Some(())
+}
+
 fn format_trace(steps: &[TraceStep]) -> Option<String> {
     if steps.is_empty() {
         return None;
@@ -1662,22 +1654,16 @@ fn format_trace(steps: &[TraceStep]) -> Option<String> {
     for step in steps {
         let part = match step {
             TraceStep::Edit { path } => {
-                if path.is_empty() || path.contains(" -> ") || !shorthand_scalar_safe(path) {
+                if path.contains(" -> ") || !shorthand_scalar_safe(path) {
                     return None;
                 }
                 format!("edit {path}")
             }
-            TraceStep::Run { command, exit: 0 } => {
-                if command.is_empty() || command.contains(" -> ") || !shorthand_scalar_safe(command) {
+            TraceStep::Run { command, exit: exit @ (0 | 1) } => {
+                if command.contains(" -> ") || !shorthand_scalar_safe(command) {
                     return None;
                 }
-                format!("run {command}")
-            }
-            TraceStep::Run { command, exit: 1 } => {
-                if command.is_empty() || command.contains(" -> ") || !shorthand_scalar_safe(command) {
-                    return None;
-                }
-                format!("fail {command}")
+                format!("{} {command}", if *exit == 0 { "run" } else { "fail" })
             }
             TraceStep::Run { .. } => return None,
             TraceStep::Stop => String::from("stop"),
@@ -1690,16 +1676,12 @@ fn format_trace(steps: &[TraceStep]) -> Option<String> {
 
 /// Attempts to render `rule` as a shorthand block body (without fences).
 /// Returns `None` when the rule uses features that only the YAML `kind:` form
-/// can represent losslessly (diff checks, path-write rules with `scope`,
-/// multi-word `suggest` keys, etc.).
+/// can represent losslessly (diff checks, multi-word `suggest` keys, etc.).
 fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<String> {
     let mut out = String::new();
     let omit_id = heading_slug == Some(rule.id.as_str());
     if !omit_id {
-        if !shorthand_scalar_safe(&rule.id) {
-            return None;
-        }
-        push_kv(&mut out, "id", &rule.id);
+        push_scalar(&mut out, "id", &rule.id)?;
     }
 
     let push_common_meta = |out: &mut String, rule: &Rule| -> Option<()> {
@@ -1708,10 +1690,7 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             push_kv(out, "max_level", cap.as_str());
         }
         if let Some(reason) = &rule.demote_reason {
-            if !shorthand_scalar_safe(reason) {
-                return None;
-            }
-            push_kv(out, "reason", reason);
+            push_scalar(out, "reason", reason)?;
         }
         if rule.on_opaque != OpaquePolicy::Allow {
             push_kv(out, "on_opaque", rule.on_opaque.as_str());
@@ -1724,75 +1703,42 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
         }
         Some(())
     };
+    let push_scope = |out: &mut String| {
+        push_list(out, "in", &rule.scope.paths)?;
+        push_list(out, "except", &rule.scope.exclude)
+    };
 
     match &rule.spec {
         RuleSpec::Action(spec) if spec.matcher.is_path_write() => {
             if !spec.suggest.is_empty() {
                 return None;
             }
-            if spec.matcher.write.is_empty()
-                || !spec.matcher.write.iter().all(|g| list_item_safe(g))
-                || !rule.scope.paths.iter().all(|g| list_item_safe(g))
-                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
-            {
-                return None;
-            }
-            if let Some(cp) = &spec.matcher.content_pattern {
-                if !shorthand_scalar_safe(cp) {
-                    return None;
-                }
-            }
             push_kv(&mut out, "when", "write");
             push_common_meta(&mut out, rule)?;
-            push_kv(&mut out, "deny", &spec.matcher.write.join(", "));
+            push_list(&mut out, "deny", &spec.matcher.write)?;
             if let Some(cp) = &spec.matcher.content_pattern {
-                push_kv(&mut out, "pattern", cp);
+                push_scalar(&mut out, "pattern", cp)?;
             }
-            if !rule.scope.paths.is_empty() {
-                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
-            }
-            if !rule.scope.exclude.is_empty() {
-                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
-            }
+            push_scope(&mut out)?;
         }
         RuleSpec::Action(spec) if spec.matcher.is_path_read() => {
             if !spec.suggest.is_empty() {
                 return None;
             }
-            if spec.matcher.read.is_empty()
-                || !spec.matcher.read.iter().all(|g| list_item_safe(g))
-                || !rule.scope.paths.iter().all(|g| list_item_safe(g))
-                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
-            {
-                return None;
-            }
             push_kv(&mut out, "when", "read");
             push_common_meta(&mut out, rule)?;
-            push_kv(&mut out, "deny", &spec.matcher.read.join(", "));
-            if !rule.scope.paths.is_empty() {
-                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
-            }
-            if !rule.scope.exclude.is_empty() {
-                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
-            }
+            push_list(&mut out, "deny", &spec.matcher.read)?;
+            push_scope(&mut out)?;
         }
         RuleSpec::Action(spec) if spec.matcher.is_tool_match() => {
             if !spec.suggest.is_empty() || !rule.scope.paths.is_empty() || !rule.scope.exclude.is_empty() {
                 return None;
             }
-            if spec.matcher.tool.is_empty() || !spec.matcher.tool.iter().all(|g| list_item_safe(g)) {
-                return None;
-            }
-            if let Some(pat) = &spec.matcher.pattern {
-                if !shorthand_scalar_safe(pat) {
-                    return None;
-                }
-            }
             push_kv(&mut out, "when", "tool");
             push_common_meta(&mut out, rule)?;
-            push_kv(&mut out, "deny", &spec.matcher.tool.join(", "));
+            push_list(&mut out, "deny", &spec.matcher.tool)?;
             if let Some(pat) = &spec.matcher.pattern {
-                push_kv(&mut out, "pattern", pat);
+                push_scalar(&mut out, "pattern", pat)?;
             }
         }
         RuleSpec::Action(spec) => {
@@ -1848,9 +1794,6 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
                             if s.is_none() && f.is_none() {
                                 item.push_str(" *");
                             }
-                            if !list_item_safe(&item) {
-                                return None;
-                            }
                             deny_items.push(item);
                         }
                     }
@@ -1868,27 +1811,15 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
                     return None;
                 }
             }
-            if let Some(pat) = &m.pattern {
-                if !shorthand_scalar_safe(pat) {
-                    return None;
-                }
-            }
 
             push_kv(&mut out, "when", "run");
             push_common_meta(&mut out, rule)?;
-            if !deny_items.is_empty() {
-                push_kv(&mut out, "deny", &deny_items.join(", "));
-            }
+            push_list(&mut out, "deny", &deny_items)?;
             if let Some(pat) = &m.pattern {
-                push_kv(&mut out, "pattern", pat);
+                push_scalar(&mut out, "pattern", pat)?;
             }
             for (key, list) in [("unless", &m.unless), ("on_branch", &m.on_branch)] {
-                if !list.iter().all(|item| list_item_safe(item)) {
-                    return None;
-                }
-                if !list.is_empty() {
-                    push_kv(&mut out, key, &list.join(", "));
-                }
+                push_list(&mut out, key, list)?;
             }
             for (k, v) in &spec.suggest {
                 if k == "*" {
@@ -1899,67 +1830,36 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             }
         }
         RuleSpec::Artifact(ArtifactCheck::Line(line)) => {
-            if !shorthand_scalar_safe(&line.pattern) {
-                return None;
-            }
-            if !rule.scope.paths.iter().all(|g| list_item_safe(g))
-                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
-            {
-                return None;
-            }
             push_kv(&mut out, "when", "commit");
             push_common_meta(&mut out, rule)?;
-            push_kv(&mut out, "pattern", &line.pattern);
-            if !rule.scope.paths.is_empty() {
-                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
-            }
-            if !rule.scope.exclude.is_empty() {
-                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
-            }
+            push_scalar(&mut out, "pattern", &line.pattern)?;
+            push_scope(&mut out)?;
         }
         RuleSpec::Artifact(ArtifactCheck::Command(cmd)) => {
-            if !shorthand_scalar_safe(&cmd.command) {
-                return None;
-            }
-            if !rule.scope.paths.iter().all(|g| list_item_safe(g))
-                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
-            {
-                return None;
-            }
             push_kv(&mut out, "when", "commit");
             push_common_meta(&mut out, rule)?;
-            push_kv(&mut out, "command", &cmd.command);
+            push_scalar(&mut out, "command", &cmd.command)?;
             if let Some(t) = cmd.timeout_secs {
                 push_kv(&mut out, "timeout", &t.to_string());
             }
-            if !rule.scope.paths.is_empty() {
-                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
-            }
-            if !rule.scope.exclude.is_empty() {
-                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
-            }
+            push_scope(&mut out)?;
         }
         RuleSpec::Artifact(ArtifactCheck::Diff(_) | ArtifactCheck::Unsupported { .. }) => {
             return None;
         }
         RuleSpec::Freshness(spec) => {
-            if spec.commands.is_empty() || !spec.commands.iter().all(|c| shorthand_scalar_safe(c)) {
-                return None;
-            }
-            if !spec.changed.iter().chain(&spec.before).all(|g| list_item_safe(g)) {
+            if spec.commands.is_empty() {
                 return None;
             }
             push_kv(&mut out, "when", "finish");
             push_common_meta(&mut out, rule)?;
             for cmd in &spec.commands {
-                push_kv(&mut out, "require", cmd);
+                push_scalar(&mut out, "require", cmd)?;
             }
-            if !spec.changed.is_empty() && spec.changed != ["**"] {
-                push_kv(&mut out, "after", &spec.changed.join(", "));
+            if spec.changed != ["**"] {
+                push_list(&mut out, "after", &spec.changed)?;
             }
-            if !spec.before.is_empty() {
-                push_kv(&mut out, "before", &spec.before.join(", "));
-            }
+            push_list(&mut out, "before", &spec.before)?;
             if spec.accept_scoped {
                 push_kv(&mut out, "scoped", "yes");
             }
@@ -1973,46 +1873,20 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
     }
 
     if !rule.message.is_empty() && rule.message != rule.from.quote {
-        if !shorthand_scalar_safe(&rule.message) {
-            return None;
-        }
-        push_kv(&mut out, "say", &rule.message);
+        push_scalar(&mut out, "say", &rule.message)?;
     }
     if let Some(fix) = &rule.fix {
-        if !shorthand_scalar_safe(fix) {
-            return None;
-        }
-        push_kv(&mut out, "fix", fix);
+        push_scalar(&mut out, "fix", fix)?;
     }
 
     match &rule.tests {
         Fixtures::None => {}
-        Fixtures::Action { matching, no_match } => {
-            for ok in no_match {
-                if !shorthand_scalar_safe(ok) {
-                    return None;
-                }
-                push_kv(&mut out, "ok", ok);
+        Fixtures::Action { matching: bad, no_match: ok } | Fixtures::Snippets { invalid: bad, valid: ok } => {
+            for line in ok {
+                push_scalar(&mut out, "ok", line)?;
             }
-            for bad in matching {
-                if !shorthand_scalar_safe(bad) {
-                    return None;
-                }
-                push_kv(&mut out, "bad", bad);
-            }
-        }
-        Fixtures::Snippets { invalid, valid } => {
-            for ok in valid {
-                if !shorthand_scalar_safe(ok) {
-                    return None;
-                }
-                push_kv(&mut out, "ok", ok);
-            }
-            for bad in invalid {
-                if !shorthand_scalar_safe(bad) {
-                    return None;
-                }
-                push_kv(&mut out, "bad", bad);
+            for line in bad {
+                push_scalar(&mut out, "bad", line)?;
             }
         }
         Fixtures::Diff(_) => return None,

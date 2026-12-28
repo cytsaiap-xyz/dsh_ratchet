@@ -91,13 +91,6 @@ impl HookTranslator for AmpTranslator {
         Harness::Amp
     }
 
-    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
-        match event {
-            HookEventName::PreToolUse => allow_json("action", "allow"),
-            _ => empty_json(),
-        }
-    }
-
     fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
         let meta = EventMeta {
             session_id: extract_session_id(payload),
@@ -182,12 +175,8 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
     translate_input_bytes(&AmpTranslator, event, stdin)
 }
 
-/// Translates a Claude-shaped `HookOutput` into the Amp plugin contract (always exit 0):
-/// - `tool.call` Deny -> `{"action":"reject-and-continue","message":"..."}`
-/// - `tool.call` Warn -> `{"action":"allow","systemMessage":"..."}`
-/// - `tool.call` Allow -> `{"action":"allow"}`
-/// - `agent.end` Block -> `{"action":"continue","userMessage":"..."}`
-/// - `agent.end` Allow -> `{}`
+/// Translates a Claude-shaped `HookOutput` into the Amp plugin contract
+/// (always exit 0; see the module's documentation).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
     match event {
         HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {

@@ -4,11 +4,15 @@ fn texts(s: &str) -> Vec<String> {
     parse(s).into_iter().map(|c| c.text).collect()
 }
 
-fn programs(s: &str) -> Vec<String> {
+pub(super) fn programs(s: &str) -> Vec<String> {
     parse(s).into_iter().map(|c| c.program).collect()
 }
 
-fn find<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
+pub(super) fn has(s: &str, program: &str) -> bool {
+    programs(s).iter().any(|p| p == program)
+}
+
+pub(super) fn find<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
     cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
 }
 
@@ -1191,13 +1195,13 @@ fn a_script_in_another_shells_syntax_is_read_and_is_opaque() {
 
 /// Where the command of `program` in `line` may run, and whether a `cd`
 /// before it went somewhere the line does not say.
-fn place(line: &str, program: &str) -> (Vec<String>, bool) {
+pub(super) fn place(line: &str, program: &str) -> (Vec<String>, bool) {
     let cmds = parse(line);
     let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
     (c.dirs.clone(), c.dir_unknown)
 }
 
-fn known(dirs: &[&str]) -> (Vec<String>, bool) {
+pub(super) fn known(dirs: &[&str]) -> (Vec<String>, bool) {
     (dirs.iter().map(|d| (*d).to_owned()).collect(), false)
 }
 

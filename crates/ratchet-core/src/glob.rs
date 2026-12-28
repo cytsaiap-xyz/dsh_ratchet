@@ -477,10 +477,8 @@ impl<'a> Parser<'a> {
                 '[' if !in_range && self.peek() == Some(':') => {
                     if let Some(class_ranges) = self.try_parse_posix_class() {
                         ranges.extend_from_slice(class_ranges);
-                        in_range = false;
                     } else {
                         ranges.push(('[', '['));
-                        in_range = false;
                     }
                 }
                 c => {
@@ -503,36 +501,20 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_posix_class(&mut self) -> Option<&'static [(char, char)]> {
-        let saved_chars = self.chars.clone();
-        let saved_prev = self.prev;
-        let saved_cur = self.cur;
-
-        if self.bump() != Some(':') {
-            self.chars = saved_chars;
-            self.prev = saved_prev;
-            self.cur = saved_cur;
-            return None;
-        }
+        // Read ahead on a copy: when it is no class, the parser has not moved.
+        let mut ahead = self.chars.clone();
+        let _ = ahead.next(); // the `:` the caller saw
         let mut name = String::new();
         loop {
-            match self.bump() {
-                Some(':') if self.peek() == Some(']') => {
-                    let _ = self.bump();
-                    let found = posix_class_ranges(&name);
-                    if found.is_none() {
-                        self.chars = saved_chars;
-                        self.prev = saved_prev;
-                        self.cur = saved_cur;
-                    }
-                    return found;
+            match ahead.next()? {
+                ':' if ahead.peek() == Some(&']') => {
+                    let _ = ahead.next();
+                    let found = posix_class_ranges(&name)?;
+                    self.chars = ahead;
+                    return Some(found);
                 }
-                Some(c) if c.is_ascii_lowercase() && name.len() < 8 => name.push(c),
-                _ => {
-                    self.chars = saved_chars;
-                    self.prev = saved_prev;
-                    self.cur = saved_cur;
-                    return None;
-                }
+                c if c.is_ascii_lowercase() && name.len() < 8 => name.push(c),
+                _ => return None,
             }
         }
     }

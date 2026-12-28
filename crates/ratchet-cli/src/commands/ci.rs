@@ -165,11 +165,7 @@ pub(crate) fn git_hook_cmd(action: GitHookAction) -> Result<i32> {
     }
 }
 
-pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: bool) -> Result<i32> {
-    if print {
-        out!("{CI_WORKFLOW_YAML}");
-        return Ok(0);
-    }
+pub(crate) fn ci_init_in(root: &Path, force: bool, skip_existing: bool) -> Result<i32> {
     let path = root.join(CI_WORKFLOW_FILE);
     if path.exists() && !force {
         if skip_existing {
@@ -196,7 +192,7 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
         }
         CiAction::Init { print: false, force } => {
             let root = find_root()?;
-            ci_init_in(&root, false, force, false)
+            ci_init_in(&root, force, false)
         }
     }
 }
@@ -221,7 +217,8 @@ pub(crate) fn lint_cmd(
     no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, format, strict, root, show_all_prose: all, no_baseline });
+        let options = crate::lint::LintOptions { paths, json: format.is_document(), strict, root, no_baseline };
+        return crate::lint::run_with_options(&options, format, all);
     }
     // A fix prints what it changed before the report; a SARIF document or
     // a run of annotations has no place for that.

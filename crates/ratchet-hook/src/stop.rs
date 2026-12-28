@@ -180,9 +180,6 @@ pub(crate) fn record_evidence(
         .filter_map(|r| r.freshness())
         .flat_map(|f| f.commands.iter().cloned())
         .collect();
-    if families.is_empty() {
-        return Ok(HookOutput::silent());
-    }
     // `cargo() { :; }; cargo test` runs a function, not the tests.
     if freshness::redefines_family_program(&command, &families) {
         return Ok(HookOutput::silent());

@@ -172,10 +172,7 @@ fn doctor_counts_only_the_repository_rule_blocks() {
 #[test]
 fn a_repository_rule_with_the_same_id_wins() {
     let env = Env::new("dup");
-    env.write(
-        "CLAUDE.md",
-        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
-    );
+    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
     env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
     env.opt_in("~/.agents/AGENTS.md\n");
     env.ok(&["init", "--yes"]);
@@ -364,10 +361,7 @@ fn a_typo_in_a_personal_file_is_a_note_and_the_repository_still_works() {
 #[test]
 fn a_replaced_personal_rule_is_shown_by_status_and_doctor() {
     let env = Env::new("replaced");
-    env.write(
-        "CLAUDE.md",
-        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
-    );
+    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
     env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
     env.opt_in("~/.agents/AGENTS.md\n");
     env.ok(&["sync"]);
@@ -397,10 +391,7 @@ fn add_pack_writes_a_check_whose_id_only_a_personal_rule_has() {
 #[test]
 fn status_json_lists_the_load_notes() {
     let env = Env::new("json-notes");
-    env.write(
-        "CLAUDE.md",
-        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
-    );
+    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
     env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
     env.opt_in("~/.agents/AGENTS.md\n");
     env.ok(&["sync"]);

@@ -425,114 +425,39 @@ fn self_correction_rate_in_status_and_audit() {
         "# Rules\n\n```rule\nid: no-npm\nwhen: run\nlevel: enforce\ndeny: npm *\nuse: pnpm\nsay: Use pnpm.\nok: pnpm add zod\nbad: npm install zod\n```\n\n```rule\nid: protect-env\nwhen: write\nlevel: enforce\ndeny: **/.env*\nsay: Never edit .env.\nok: src/app.ts\nbad: .env\n```\n",
     );
     repo.ok(&["sync", "--harness", "claude"]);
-    let cwd = repo.dir.display().to_string();
+    let call = |session: &str, tool: &str, input: Value, id: &str| {
+        repo.hook(
+            "pre-tool-use",
+            &[],
+            &json!({
+                "session_id": session,
+                "cwd": repo.dir,
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": input,
+                "tool_use_id": id
+            }),
+        )
+    };
 
     // Session 1: 1st block -> immediate clean retry (direct self-correction).
-    let d1 = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-direct",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": "npm install zod" },
-            "tool_use_id": "u1"
-        }),
-    );
+    let d1 = call("s-direct", "Bash", json!({ "command": "npm install zod" }), "u1");
     assert!(d1.stdout.contains("\"deny\""));
-    let ok1 = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-direct",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": "pnpm add zod" },
-            "tool_use_id": "u2"
-        }),
-    );
+    let ok1 = call("s-direct", "Bash", json!({ "command": "pnpm add zod" }), "u2");
     assert!(ok1.stdout.is_empty());
 
     // Session 2: 1st block -> repeat block -> clean retry (eventual, NOT direct).
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-repeat",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": "npm install lodash" },
-            "tool_use_id": "u3"
-        }),
-    );
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-repeat",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": "npm install lodash" },
-            "tool_use_id": "u4"
-        }),
-    );
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-repeat",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": "pnpm add lodash" },
-            "tool_use_id": "u5"
-        }),
-    );
+    call("s-repeat", "Bash", json!({ "command": "npm install lodash" }), "u3");
+    call("s-repeat", "Bash", json!({ "command": "npm install lodash" }), "u4");
+    call("s-repeat", "Bash", json!({ "command": "pnpm add lodash" }), "u5");
 
     // Session 3: block that stays unresolved (no clean retry).
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-unresolved",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Write",
-            "tool_input": { "file_path": repo.dir.join(".env"), "content": "X=1" },
-            "tool_use_id": "u6"
-        }),
-    );
+    call("s-unresolved", "Write", json!({ "file_path": repo.dir.join(".env"), "content": "X=1" }), "u6");
 
     // Session 4: block cleared by human `ratchet approve` -> excluded from agent rate!
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-approved",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Write",
-            "tool_input": { "file_path": repo.dir.join(".env"), "content": "X=2" },
-            "tool_use_id": "u7"
-        }),
-    );
+    call("s-approved", "Write", json!({ "file_path": repo.dir.join(".env"), "content": "X=2" }), "u7");
     repo.ok(&["approve", "--write", ".env"]);
-    let _ = repo.hook(
-        "pre-tool-use",
-        &[],
-        &json!({
-            "session_id": "s-approved",
-            "cwd": cwd,
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Write",
-            "tool_input": { "file_path": repo.dir.join(".env"), "content": "X=2" },
-            "tool_use_id": "u8"
-        }),
-    );
+    call("s-approved", "Write", json!({ "file_path": repo.dir.join(".env"), "content": "X=2" }), "u8");
 
     // Totals across evaluated blocks: 3 evaluated (2 self-corrected, 1 direct, 1 unresolved); 1 human-approved excluded.
     let st_json: Value = serde_json::from_str(&repo.ok(&["status", "--json"])).unwrap();

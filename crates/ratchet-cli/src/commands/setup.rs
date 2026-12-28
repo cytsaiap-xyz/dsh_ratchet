@@ -82,10 +82,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
             sentences.extend(guidance::split_sentences(&f.path, &text));
         }
     }
-    let need_migrations = sentences
-        .iter()
-        .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
-    let tc = detect_toolchain_fast(&root, need_migrations);
+    let tc = detect_toolchain_fast(&root, &sentences);
 
     // 2. Propose rules (or toolchain starter packs on fresh repos).
     let proposed = catalogue::propose(&sentences, &tc);
@@ -233,17 +230,13 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     apply_starting_level(&mut new_rules, starting_level);
     let level_label = format_level_counts(&new_rules, starting_level);
     if !new_rules.is_empty() {
+        let comments = if !repo_configured && !from_starter_packs { prose_comments(&left) } else { Vec::new() };
         if opts.inline {
             let (written_files, fallback_rules) = write_inline_proposals(&root, &new_rules)?;
             for (rel, count) in &written_files {
                 outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "rule", "rules"));
             }
             if !fallback_rules.is_empty() {
-                let comments = if !repo_configured && !from_starter_packs {
-                    prose_comments(&left)
-                } else {
-                    Vec::new()
-                };
                 let added = write_or_merge_checks_yaml(&root, &fallback_rules, &comments)?;
                 if added > 0 {
                     let fb_label = format_level_counts(&fallback_rules, starting_level);
@@ -251,11 +244,6 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
                 }
             }
         } else {
-            let comments = if !repo_configured && !from_starter_packs {
-                prose_comments(&left)
-            } else {
-                Vec::new()
-            };
             let added = write_or_merge_checks_yaml(&root, &new_rules, &comments)?;
             if added > 0 {
                 outln!("Wrote {} to {} ({level_label}).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
@@ -273,7 +261,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     // 6. Optional git pre-commit hook and CI workflow.
     let git_hook_done = opts.git_hook && git_hook_install(&root, false)? == 0;
     if opts.ci {
-        ci_init_in(&root, false, false, true)?;
+        ci_init_in(&root, false, true)?;
     }
 
     // 7. Fixture self-test across all installed rules.

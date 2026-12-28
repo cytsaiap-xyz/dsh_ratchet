@@ -1,11 +1,8 @@
 //! How a line is read: the fixes of 0.4.0 to the lexer, here-documents,
 //! loops and the shells and launchers it reads through.
 
+use super::tests::{find, has, known, place, programs};
 use super::*;
-
-fn programs(s: &str) -> Vec<String> {
-    parse(s).into_iter().map(|c| c.program).collect()
-}
 
 #[test]
 fn ansi_c_quoting_decodes_unicode_and_control_escapes() {
@@ -19,10 +16,6 @@ fn ansi_c_quoting_decodes_unicode_and_control_escapes() {
     // which is not UTF-8.
     assert_eq!(parse("echo $'\\uzz'")[0].args, ["\\uzz"]);
     assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\u{fffd}\u{fffd}\u{fffd}x"]);
-}
-
-fn has(s: &str, program: &str) -> bool {
-    programs(s).iter().any(|p| p == program)
 }
 
 #[test]
@@ -226,10 +219,6 @@ fn a_command_after_an_array_element_assignment_is_read() {
     assert_eq!(programs("a[0] npm"), ["a[0]"]);
 }
 
-fn find<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
-    cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
-}
-
 #[test]
 fn watch_runs_its_words_through_a_shell() {
     assert!(has("watch -n 5 'npm run build'", "npm"));
@@ -289,16 +278,6 @@ fn more_launchers_of_the_listed_kind_are_read() {
         assert!(!reads_through(p), "{p}");
     }
     assert!(reads_through("env") && reads_through("watch") && reads_through("bash"));
-}
-
-fn place(line: &str, program: &str) -> (Vec<String>, bool) {
-    let cmds = parse(line);
-    let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
-    (c.dirs.clone(), c.dir_unknown)
-}
-
-fn known(dirs: &[&str]) -> (Vec<String>, bool) {
-    (dirs.iter().map(|d| (*d).to_owned()).collect(), false)
 }
 
 #[test]

@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
 use ratchet_core::types::{Event, EventKind, Level, Plan, Rule};
 use ratchet_io::{backtest, paths, plan as plan_io, skills, state};
+use ratchet_syntax::guidance::Sentence;
 use ratchet_syntax::{checks, skill};
 
 use crate::catalogue::{self, LeftAsProse, Proposal};
@@ -244,37 +245,15 @@ pub(crate) fn next_starting_level(level: Level) -> Level {
 }
 
 pub(crate) fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
-    let enforce = rules.iter().filter(|r| r.level == Level::Enforce).count();
-    let ask = rules.iter().filter(|r| r.level == Level::Ask).count();
-    let warn = rules.iter().filter(|r| r.level == Level::Warn).count();
-    let shadow = rules.iter().filter(|r| r.level == Level::Shadow).count();
-    let mut parts = Vec::new();
-    if enforce > 0 {
-        parts.push(format!("{enforce} enforce"));
-    }
-    if ask > 0 {
-        parts.push(format!("{ask} ask"));
-    }
-    if warn > 0 {
-        parts.push(format!("{warn} warn"));
-    }
-    if shadow > 0 {
-        parts.push(format!("{shadow} shadow"));
-    }
-    match parts.len() {
-        0 => fallback.as_str().to_string(),
-        1 => {
-            if enforce > 0 {
-                "enforce".to_string()
-            } else if ask > 0 {
-                "ask".to_string()
-            } else if warn > 0 {
-                "warn".to_string()
-            } else {
-                "shadow".to_string()
-            }
-        }
-        _ => parts.join(", "),
+    let counts: Vec<(usize, &str)> = [Level::Enforce, Level::Ask, Level::Warn, Level::Shadow]
+        .into_iter()
+        .map(|level| (rules.iter().filter(|r| r.level == level).count(), level.as_str()))
+        .filter(|(n, _)| *n > 0)
+        .collect();
+    match counts.as_slice() {
+        [] => fallback.as_str().to_string(),
+        [(_, level)] => level.to_string(),
+        _ => counts.iter().map(|(n, level)| format!("{n} {level}")).collect::<Vec<_>>().join(", "),
     }
 }
 
@@ -287,179 +266,18 @@ pub(crate) fn level_guidance_line(level: Level) -> &'static str {
     }
 }
 
-/// Fast toolchain probe that skips the full-repo `find_migration_dirs` walk
-/// unless `need_migrations` is true (saving a 20k-entry walk on large repos).
-pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detect::Toolchain {
+/// The toolchain of the repository at `root`. Its `migrations` directories are
+/// looked for, a walk of up to 20,000 entries, only where one of `sentences`
+/// may be about them.
+pub(crate) fn detect_toolchain_fast(root: &Path, sentences: &[Sentence]) -> detect::Toolchain {
+    let need_migrations = sentences
+        .iter()
+        .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
     if need_migrations {
-        return detect::detect_toolchain(root);
+        detect::detect_toolchain(root)
+    } else {
+        detect::detect_toolchain_fast(root)
     }
-    let read_small = |path: &Path| -> Option<String> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        fs::read_to_string(path).ok()
-    };
-    let makefile_has_test = |dir: &Path| -> bool {
-        for makefile in ["Makefile", "makefile", "GNUmakefile"] {
-            if let Some(text) = read_small(&dir.join(makefile)) {
-                if text.lines().any(|l| {
-                    let t = l.trim_start();
-                    if t.starts_with('#') || l.starts_with('\t') {
-                        return false;
-                    }
-                    let Some((head, after)) = t.split_once(':') else { return false };
-                    if after.starts_with('=') || head.contains('=') {
-                        return false;
-                    }
-                    head.split_whitespace().any(|w| w == "test")
-                }) {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    let probe = |dir: &Path, rel_prefix: &str| -> detect::Toolchain {
-        let exists = |p: &str| dir.join(p).is_file();
-        let rel = |p: &str| if rel_prefix.is_empty() { p.to_string() } else { format!("{rel_prefix}/{p}") };
-        let mut package_manager = None;
-        let mut lockfile = None;
-        for (file, pm) in detect::LOCKFILES {
-            if exists(file) {
-                package_manager = Some(pm.to_string());
-                lockfile = Some(rel(file));
-                break;
-            }
-        }
-        let package_json = read_small(&dir.join("package.json"))
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        detect::settle_js_lockfiles(&exists, &rel, package_json.as_ref(), &mut package_manager, &mut lockfile);
-        let js_conflict = lockfile.is_some() && package_manager.is_none();
-        if package_manager.is_none() && !js_conflict {
-            if let Some(pm) = package_json
-                .as_ref()
-                .and_then(|v| v.get("packageManager"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.split('@').next())
-            {
-                if ["pnpm", "yarn", "bun", "npm"].contains(&pm) {
-                    package_manager = Some(pm.to_string());
-                }
-            }
-        }
-        if package_manager.is_none() && !js_conflict && exists("Cargo.toml") {
-            package_manager = Some("cargo".to_string());
-        }
-        let has_gradle = exists("build.gradle") || exists("build.gradle.kts");
-        let has_maven = exists("pom.xml");
-        let language = if package_json.is_some() {
-            detect::Language::Node
-        } else if exists("Cargo.toml") {
-            detect::Language::Rust
-        } else if exists("pyproject.toml") || exists("setup.py") || exists("requirements.txt") {
-            detect::Language::Python
-        } else if exists("go.mod") {
-            detect::Language::Go
-        } else if has_maven || has_gradle {
-            detect::Language::Java
-        } else {
-            detect::Language::Unknown
-        };
-        let mut test_command = None;
-        let mut test_runner = None;
-        if let Some(script) = package_json
-            .as_ref()
-            .and_then(|v| v.get("scripts"))
-            .and_then(|s| s.get("test"))
-            .and_then(|t| t.as_str())
-        {
-            if !script.trim().is_empty() && !script.contains("no test specified") {
-                let pm = package_manager
-                    .as_deref()
-                    .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
-                    .unwrap_or("npm");
-                test_command = Some(format!("{pm} test"));
-                test_runner = detect::test_script_runner(script);
-            }
-        }
-        if test_command.is_none() && exists("Cargo.toml") {
-            test_command = Some("cargo test".to_string());
-        }
-        if test_command.is_none() && exists("pyproject.toml") {
-            test_command = Some(match package_manager.as_deref() {
-                Some("uv") => "uv run pytest".to_string(),
-                Some("poetry") => "poetry run pytest".to_string(),
-                _ => "pytest".to_string(),
-            });
-        }
-        if test_command.is_none() && exists("go.mod") {
-            test_command = Some("go test ./...".to_string());
-        }
-        if test_command.is_none() && has_gradle {
-            test_command = Some(if exists("gradlew") { "./gradlew test" } else { "gradle test" }.to_string());
-        }
-        if test_command.is_none() && has_maven {
-            test_command = Some(if exists("mvnw") { "./mvnw test" } else { "mvn test" }.to_string());
-        }
-        if test_command.is_none() && makefile_has_test(dir) {
-            test_command = Some("make test".to_string());
-        }
-        detect::Toolchain {
-            package_manager,
-            lockfile,
-            test_command,
-            test_runner,
-            language,
-            migration_dirs: Vec::new(),
-        }
-    };
-
-    let mut tc = probe(root, "");
-    if tc.language == detect::Language::Unknown {
-        const SKIP: [&str; 14] = [
-            ".git", ".hg", ".svn", "node_modules", "target", "dist", "build", "out", "vendor",
-            ".venv", "venv", "__pycache__", ".next", ".ratchet",
-        ];
-        let collect_children = |parent: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>| {
-            let Ok(read) = fs::read_dir(parent) else { return };
-            let mut names: Vec<String> = read
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| !n.starts_with('.') && !SKIP.contains(&n.as_str()))
-                .collect();
-            names.sort_unstable();
-            for name in names {
-                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-                out.push((parent.join(&name), rel));
-            }
-        };
-        let mut level1 = Vec::new();
-        collect_children(root, "", &mut level1);
-        let mut subdirs = level1.clone();
-        for (p, rel) in &level1 {
-            collect_children(p, rel, &mut subdirs);
-        }
-        for (dir, rel) in subdirs {
-            let sub = probe(&dir, &rel);
-            if sub.language != detect::Language::Unknown {
-                tc.language = sub.language;
-                if tc.package_manager.is_none() {
-                    tc.package_manager = sub.package_manager;
-                }
-                if tc.lockfile.is_none() {
-                    tc.lockfile = sub.lockfile;
-                }
-                if tc.test_command.is_none() {
-                    tc.test_command = sub.test_command;
-                    tc.test_runner = sub.test_runner;
-                }
-                break;
-            }
-        }
-    }
-    tc
 }
 
 /// Auto-proposes toolchain-relevant starter packs when no prose sentences matched.
@@ -801,8 +619,8 @@ mod tests {
         assert!(props.iter().any(|p| p.rule.id == "no-skipped-tests"), "{props:?}");
     }
 
-    /// init's own probe reads two disagreeing lockfiles as `detect` does,
-    /// and the starter packs then enforce no package manager.
+    /// init reads two disagreeing lockfiles as `detect` does, and the starter
+    /// packs then enforce no package manager.
     #[test]
     fn two_lockfiles_of_different_managers_propose_no_package_manager_rule() {
         let root = std::env::temp_dir().join(format!("ratchet-shared-two-lockfiles-{}", std::process::id()));
@@ -811,7 +629,7 @@ mod tests {
         fs::write(root.join("package.json"), "{\"name\":\"app\",\"scripts\":{\"dev\":\"vite\"}}").unwrap();
         fs::write(root.join("bun.lockb"), "").unwrap();
         fs::write(root.join("package-lock.json"), "{}").unwrap();
-        let tc = detect_toolchain_fast(&root, false);
+        let tc = detect_toolchain_fast(&root, &[]);
         assert_eq!(tc, crate::detect::detect_toolchain_fast(&root));
         assert_eq!(tc.package_manager, None);
         let ids: Vec<String> = starter_pack_fallback(&tc, &[]).into_iter().map(|p| p.rule.id).collect();
