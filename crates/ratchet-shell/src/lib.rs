@@ -5727,11 +5727,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     }
     match program {
         "eval" => {
-            if args.is_empty() {
-                return Unwrap::None;
-            }
-            let script: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-            return Unwrap::Script { script: script.join(" "), pipefail: false };
+            return joined_script("", args);
         }
         "find" => {
             let mut ranges = Vec::new();
@@ -5857,7 +5853,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
         if let Some(long) = full.strip_prefix("--") {
             let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
-                return Err(env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
+                return Err(joined_script(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
             }
             if matches!(program, "taskset" | "chrt" | "prlimit") && (t == "--pid" || t.starts_with("--pid=")) {
                 // These act on a running process; nothing is started.
@@ -5889,7 +5885,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
             }
             if program == "env" {
                 if let Some(p) = cluster.find('S') {
-                    return Err(env_split_string(&cluster[p + 1..], &args[i + 1..]));
+                    return Err(joined_script(&cluster[p + 1..], &args[i + 1..]));
                 }
             }
             // A value-taking option at the end of the cluster consumes the
@@ -6064,12 +6060,7 @@ fn sg_script(args: &[Word]) -> Unwrap {
     if args.get(i).is_some_and(|w| w.text == "-c") {
         i += 1;
     }
-    let words: Vec<&str> = args.get(i..).unwrap_or_default().iter().map(|w| w.text.as_str()).collect();
-    if words.is_empty() {
-        Unwrap::None
-    } else {
-        Unwrap::Script { script: words.join(" "), pipefail: false }
-    }
+    joined_script("", args.get(i..).unwrap_or_default())
 }
 
 /// `name[subscript]=value` (or `+=`): an array element assigned in front of
@@ -6379,12 +6370,7 @@ fn cmd_script(args: &[Word]) -> Unwrap {
         let t = args[i].text.as_str();
         let switch = if t.starts_with("//") { &t[1..] } else { t };
         if switch.eq_ignore_ascii_case("/c") || switch.eq_ignore_ascii_case("/k") {
-            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
-            return if rest.is_empty() {
-                Unwrap::None
-            } else {
-                Unwrap::Script { script: rest.join(" "), pipefail: false }
-            };
+            return joined_script("", &args[i + 1..]);
         }
         if t.starts_with('/') {
             i += 1;
@@ -6468,38 +6454,24 @@ fn powershell_script(args: &[Word], windows: bool) -> Unwrap {
             break;
         }
         if windows && ps_switch(t).is_none() {
-            let script: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
-            return Unwrap::Script { script: script.join(" "), pipefail: false };
+            return joined_script("", &args[i..]);
         }
         if is_ps_encoded_flag(t.split_once(':').map_or(t, |(flag, _)| flag)) {
             return Unwrap::Opaque(Opaque::Syntax);
         }
         if let Some((flag, attached)) = t.split_once(':') {
             if is_ps_command_flag(flag) {
-                let mut parts: Vec<&str> = Vec::new();
-                if !attached.is_empty() {
-                    parts.push(attached);
-                }
-                parts.extend(args[i + 1..].iter().map(|w| w.text.as_str()));
-                return if parts.is_empty() {
-                    Unwrap::None
-                } else {
-                    Unwrap::Script { script: parts.join(" "), pipefail: false }
-                };
+                return joined_script(attached, &args[i + 1..]);
             }
             i += 1;
             continue;
         }
         if is_ps_command_flag(t) {
-            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
-            if rest.as_slice() == ["-"] {
+            let rest = &args[i + 1..];
+            if matches!(rest, [w] if w.text == "-") {
                 return Unwrap::Stdin { pipefail: false };
             }
-            return if rest.is_empty() {
-                Unwrap::None
-            } else {
-                Unwrap::Script { script: rest.join(" "), pipefail: false }
-            };
+            return joined_script("", rest);
         }
         if let Some(switch) = ps_switch(t) {
             if starts_ps_switch(switch, "file", "f") {
@@ -6519,31 +6491,18 @@ fn invoke_expression_script(args: &[Word]) -> Unwrap {
     if let Some(first) = args.first() {
         if let Some((flag, attached)) = first.text.split_once(':') {
             if is_ps_command_flag(flag) {
-                let mut parts: Vec<&str> = Vec::new();
-                if !attached.is_empty() {
-                    parts.push(attached);
-                }
-                parts.extend(args[1..].iter().map(|w| w.text.as_str()));
-                return if parts.is_empty() {
-                    Unwrap::None
-                } else {
-                    Unwrap::Script { script: parts.join(" "), pipefail: false }
-                };
+                return joined_script(attached, &args[1..]);
             }
         } else if is_ps_command_flag(&first.text) {
             i = 1;
         }
     }
-    let rest: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
-    if rest.is_empty() {
-        Unwrap::None
-    } else {
-        Unwrap::Script { script: rest.join(" "), pipefail: false }
-    }
+    joined_script("", &args[i..])
 }
 
-/// `env -S 'cmd args' more`: the string is split into a command line.
-fn env_split_string(attached: &str, rest: &[Word]) -> Unwrap {
+/// The script the words make joined with spaces, after `attached` when that
+/// is not empty (`env -S'cmd args' more`, `-Command:cmd args`).
+fn joined_script(attached: &str, rest: &[Word]) -> Unwrap {
     let mut parts: Vec<&str> = Vec::new();
     if !attached.is_empty() {
         parts.push(attached);
