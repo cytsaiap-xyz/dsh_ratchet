@@ -1013,11 +1013,7 @@ fn handle_stale_stamp(
             // handler, so PreToolUse is also allowed to repair local hooks.
             // Committed `--shared` hooks are never overwritten automatically.
             let is_shared = ratchet_io::harness::adapter(harness).has_shared_hooks(root);
-            let synced = if is_shared {
-                false
-            } else {
-                auto_resync_hooks(root, state_dir, plan, harness, expected)
-            };
+            let synced = !is_shared && auto_resync_hooks(root, state_dir, plan, harness, expected);
             if !quiet && due {
                 let msg = if synced {
                     STALE_UPDATED_MSG
@@ -1489,7 +1485,7 @@ fn dispatch_parsed_batch(
                 }
             }
             PreToolDecision::Allow => {
-                if rewritten.is_none() && carries_updated_input(&out) {
+                if rewritten.is_none() && codex::is_rewrite(&out) {
                     rewritten = Some(out);
                 }
             }
@@ -1506,13 +1502,6 @@ fn dispatch_parsed_batch(
         Some(out) if warnings.is_empty() => Ok(out),
         _ => Ok(HookOutput::system_message(&warnings)),
     }
-}
-
-/// An allow that rewrites the call's input (`capture_exit`).
-fn carries_updated_input(out: &HookOutput) -> bool {
-    !out.stdout.is_empty()
-        && serde_json::from_str::<serde_json::Value>(&out.stdout)
-            .is_ok_and(|v| v.pointer("/hookSpecificOutput/updatedInput").is_some())
 }
 
 fn dispatch(

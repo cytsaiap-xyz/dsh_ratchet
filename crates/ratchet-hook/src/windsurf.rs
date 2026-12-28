@@ -18,7 +18,7 @@ use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
 use crate::translate::{
-    extract_system_message, extract_write_path, first_non_empty_str, non_empty_error,
+    extract_system_message, first_non_empty_str, non_empty_error,
     non_empty_str, normalize_event_name, parse_claude_pre_tool_output, run_adapter_entry,
     translate_input_bytes, value_exit_code, EventMeta, HookTranslator, NormalizedTool,
     PreToolDecision, Translation,
@@ -106,7 +106,7 @@ impl HookTranslator for WindsurfTranslator {
             HookEventName::SessionStart => meta.session_start(),
             HookEventName::PreToolUse => {
                 let norm = if action == "prereadcode" {
-                    let path = extract_write_path(&info, &WRITE_PATH_KEYS)
+                    let path = first_non_empty_str(&info, &WRITE_PATH_KEYS)
                         .or_else(|| non_empty_str(payload, "file_path"))?;
                     NormalizedTool::read(path)
                 } else if action == "premcptooluse" {
@@ -130,7 +130,7 @@ impl HookTranslator for WindsurfTranslator {
                 } else if action == "prewritecode"
                     || first_non_empty_str(&info, &["file_path", "path"]).is_some()
                 {
-                    let path = extract_write_path(&info, &WRITE_PATH_KEYS)
+                    let path = first_non_empty_str(&info, &WRITE_PATH_KEYS)
                         .or_else(|| non_empty_str(payload, "file_path"))?;
                     NormalizedTool::write("Write", path, Some(info))
                 } else {

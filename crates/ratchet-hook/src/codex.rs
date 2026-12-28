@@ -24,15 +24,15 @@
 use std::time::Instant;
 
 use ratchet_core::freshness;
-use ratchet_core::types::{HookEventName, HookOutput, Kind, Level, PreToolUseInput, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, HookOutput, Kind, Level, PreToolUseInput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::translate::{
-    call_workdir, extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
-    json_output, non_empty_error, non_empty_str, parse_claude_pre_tool_output, patch_batch,
+    call_workdir, extract_exit_code, extract_system_message, first_non_empty_str, json_output,
+    non_empty_error, non_empty_str, normalize_tool, parse_claude_pre_tool_output, patch_batch,
     patch_writes, run_adapter_entry, take_post_response, translate_input_bytes, EventMeta,
-    HookTranslator, NormalizedTool, PreToolDecision, Translation,
+    HookTranslator, NormalizedTool, PreToolDecision, ToolMap, Translation,
 };
 use crate::runtime::{Ctx, ToolExtra};
 use crate::{Harness, Options};
@@ -44,6 +44,16 @@ const EXTRA_WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 const EXTRA_READ_TOOLS: [&str; 2] = ["read", "view"];
 const APPLY_PATCH_TOOLS: [&str; 2] = ["apply_patch", "ApplyPatch"];
 const WRITE_PATH_KEYS: [&str; 4] = ["file_path", "notebook_path", "path", "target_file"];
+
+/// For the tools that are no shell: `shell_command_forms` reads a shell call.
+const TOOL_MAP: ToolMap<'static> = ToolMap {
+    shell_tools: &[],
+    extra_write_tools: &EXTRA_WRITE_TOOLS,
+    extra_read_tools: &EXTRA_READ_TOOLS,
+    write_path_keys: &WRITE_PATH_KEYS,
+    command_keys: &[],
+    include_run_in_background: false,
+};
 
 struct CodexTranslator;
 
@@ -332,31 +342,13 @@ pub(crate) fn capture_exit(ctx: &Ctx<'_>, input: &PreToolUseInput, output: HookO
 }
 
 /// A `capture_exit` rewrite: passed to Codex as it is.
-fn is_rewrite(output: &HookOutput) -> bool {
+pub(crate) fn is_rewrite(output: &HookOutput) -> bool {
     output.exit_code == 0
         && output.stdout.contains("\"updatedInput\"")
         && serde_json::from_str::<Value>(&output.stdout).is_ok_and(|v| {
             v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str) == Some("allow")
                 && v.pointer("/hookSpecificOutput/updatedInput/command").is_some_and(Value::is_string)
         })
-}
-
-fn normalize_codex_single(tool_name: &str, tool_input: Value) -> Option<NormalizedTool> {
-    if SHELL_TOOLS.contains(&tool_name) {
-        let command = extract_shell_command(&tool_input)?;
-        let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
-        return Some(NormalizedTool::bash(command, bg));
-    }
-    if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-        return Some(NormalizedTool::write(canonical, extract_write_path(&tool_input, &WRITE_PATH_KEYS)?, Some(tool_input)));
-    }
-    if EXTRA_WRITE_TOOLS.contains(&tool_name) {
-        return Some(NormalizedTool::write("Write", extract_write_path(&tool_input, &WRITE_PATH_KEYS)?, Some(tool_input)));
-    }
-    if READ_TOOLS.contains(&tool_name) || EXTRA_READ_TOOLS.contains(&tool_name) {
-        return Some(NormalizedTool::read(extract_write_path(&tool_input, &WRITE_PATH_KEYS)?));
-    }
-    (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
 }
 
 impl HookTranslator for CodexTranslator {
@@ -408,13 +400,9 @@ impl HookTranslator for CodexTranslator {
                         batch.push(meta.pre_tool(NormalizedTool::bash(joined, bg)));
                     }
                     batch.extend(readings);
-                    return Some(if batch.len() == 1 {
-                        Translation::single(batch.swap_remove(0))
-                    } else {
-                        Translation::Batch(batch)
-                    });
+                    return Some(Translation::batch(batch));
                 }
-                Some(Translation::single(meta.pre_tool(normalize_codex_single(&tool_name, tool_input)?)))
+                Some(Translation::single(meta.pre_tool(normalize_tool(&tool_name, tool_input, &TOOL_MAP)?)))
             }
             HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
                 let tool_name = non_empty_str(payload, "tool_name")?;
@@ -422,7 +410,8 @@ impl HookTranslator for CodexTranslator {
                     return None;
                 }
                 let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
-                let mut norm = normalize_codex_single(&tool_name, tool_input)?;
+                let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
+                let mut norm = NormalizedTool::bash(extract_shell_command(&tool_input)?, bg);
                 // `capture_exit`: rules and records see the original command,
                 // and the marker line of this call gives a candidate status.
                 let (original, captured) = match norm.tool_input.command.as_deref() {
@@ -484,11 +473,8 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
     translate_input_bytes(&CodexTranslator, event, stdin)
 }
 
-/// Translates a Claude-shaped `HookOutput` into the Codex CLI output contract:
-/// - `PreToolUse` Deny -> exit 0 + `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}`;
-/// - `Stop` Block -> exit 0 + `{"decision":"block","reason":"..."}`;
-/// - `Warn` / notices -> exit 0 + `{"systemMessage":"..."}`;
-/// - `Allow` -> silent (exit 0).
+/// Translates a Claude-shaped `HookOutput` into the Codex CLI output contract
+/// (see the module's documentation).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
     let sys_msg = |msg: String| json_output(json!({ "systemMessage": msg }));
 

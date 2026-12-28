@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::translate::{
-    empty_json, extract_system_message, extract_write_path, json_output, non_empty_error,
+    empty_json, extract_system_message, first_non_empty_str, json_output, non_empty_error,
     non_empty_str, normalize_event_name, parse_claude_pre_tool_output, run_adapter_entry,
     translate_input_bytes, EventMeta, HookTranslator, NormalizedTool, PreToolDecision,
     TranslatedEvent, Translation,
@@ -223,10 +223,10 @@ fn normalize_agy_tool(name: &str, args: Value) -> Option<NormalizedTool> {
         return Some(NormalizedTool::bash(non_empty_str(&args, "CommandLine")?, None));
     }
     if FILE_TOOLS.contains(&name) {
-        return Some(NormalizedTool::write("Write", extract_write_path(&args, &WRITE_PATH_KEYS)?, Some(args)));
+        return Some(NormalizedTool::write("Write", first_non_empty_str(&args, &WRITE_PATH_KEYS)?, Some(args)));
     }
     if READ_FILE_TOOLS.contains(&name) || READ_TOOLS.contains(&name) {
-        return Some(NormalizedTool::read(extract_write_path(&args, &READ_PATH_KEYS)?));
+        return Some(NormalizedTool::read(first_non_empty_str(&args, &READ_PATH_KEYS)?));
     }
     (!name.is_empty()).then(|| NormalizedTool::other(name.to_owned(), args))
 }
