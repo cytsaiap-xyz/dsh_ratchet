@@ -16,10 +16,6 @@ use super::prose::{col_at, find_absolute, mask_code};
 use super::rules::{fence_marker, visible_prose, Visible};
 use super::{InputErrors, LintFile, LintInput, LintReport};
 
-// ---------------------------------------------------------------------------
-// Deterministic `ratchet lint --fix`
-// ---------------------------------------------------------------------------
-
 /// Result of applying strictly deterministic, zero-mangle lint fixes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LintFixResult {
@@ -298,16 +294,10 @@ pub fn apply_safe_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
             file_details.push((open_idx, detail));
         }
 
-        if file_details.is_empty() {
-            continue;
-        }
         let mut updated = String::with_capacity(original.len());
         for (content, eol) in &lines {
             updated.push_str(content);
             updated.push_str(eol);
-        }
-        if updated == original {
-            continue;
         }
         if !dry_run {
             ratchet_io::state::write_through_link(&abs_path, updated.as_bytes())
