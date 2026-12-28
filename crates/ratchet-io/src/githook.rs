@@ -113,19 +113,6 @@ pub fn detect_external_hook_manager(root: &Path) -> Option<&'static str> {
     None
 }
 
-fn has_sentinel_block(text: &str) -> bool {
-    let mut start_line = None;
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed == SENTINEL_START && start_line.is_none() {
-            start_line = Some(idx);
-        } else if trimmed == SENTINEL_END && start_line.is_some() {
-            return true;
-        }
-    }
-    false
-}
-
 /// Index of the last line of `lines` that is not blank or a comment.
 fn last_command(lines: &[&str]) -> Option<usize> {
     lines.iter().rposition(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
@@ -302,7 +289,7 @@ pub fn install_pre_commit(root: &Path, force: bool) -> Result<InstallOutcome> {
     };
 
     if let Some(interpreter) = existing.as_deref().and_then(foreign_interpreter) {
-        let undo = if existing.as_deref().is_some_and(has_sentinel_block) {
+        let undo = if existing.as_deref().and_then(strip_block).is_some() {
             " An earlier version added its block all the same: `ratchet git-hook uninstall` takes it out."
         } else {
             ""
@@ -357,7 +344,7 @@ pub fn uninstall_pre_commit(root: &Path, created_by_ratchet: bool) -> Result<boo
 pub fn status_pre_commit(root: &Path) -> Result<GitHookStatus> {
     let hook_path = resolve_hooks_dir(root)?.join("pre-commit");
     if let Ok(text) = std::fs::read_to_string(&hook_path) {
-        if has_sentinel_block(&text) {
+        if strip_block(&text).is_some() {
             return Ok(GitHookStatus::Installed);
         }
     }
