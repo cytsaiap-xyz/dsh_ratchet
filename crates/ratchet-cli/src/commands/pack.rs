@@ -92,7 +92,7 @@ pub(crate) fn add_pack(
     harness: Option<&str>,
 ) -> Result<i32> {
     if list {
-        let packs = catalogue::list_starter_packs();
+        let packs = catalogue::STARTER_PACKS;
         let w = packs.iter().map(|p| p.id.len()).max().unwrap_or(0);
         for p in packs {
             outln!("  {:w$}  {}  [{}]", p.id, p.summary, p.rule_ids.join(", "));
@@ -109,7 +109,7 @@ pub(crate) fn add_pack(
     let det = resolve_targets(&root, harness)?;
     let tc = detect_toolchain_fast(&root, &[]);
     let Some(mut pack_rules) = catalogue::build_starter_pack(pack_name, &tc) else {
-        let names: Vec<&str> = catalogue::list_starter_packs().into_iter().map(|p| p.id).collect();
+        let names: Vec<&str> = catalogue::STARTER_PACKS.iter().map(|p| p.id).collect();
         bail!("unknown pack `{pack_name}`. Available packs: {}", names.join(", "));
     };
     if pack_rules.is_empty() {

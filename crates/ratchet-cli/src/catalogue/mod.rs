@@ -30,7 +30,7 @@ use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 
 use crate::detect::Toolchain;
 
-pub use packs::{build_starter_pack, list_starter_packs};
+pub use packs::{build_starter_pack, STARTER_PACKS};
 use templates::Builder;
 
 /// A normative sentence that produced no check, with the reason.
@@ -859,10 +859,10 @@ mod tests {
 
     #[test]
     fn all_starter_packs_have_passing_fixtures() {
-        let packs = list_starter_packs();
+        let packs = STARTER_PACKS;
         assert_eq!(packs.len(), 9);
         let tc = pnpm();
-        for pack in &packs {
+        for pack in packs {
             let rules = build_starter_pack(pack.id, &tc).unwrap_or_else(|| panic!("pack {} missing", pack.id));
             assert!(!rules.is_empty(), "pack {} should produce rules", pack.id);
             for rule in &rules {
@@ -1500,7 +1500,7 @@ mod tests {
             ),
         ];
         for (tc_name, tc) in &toolchains {
-            for pack in list_starter_packs() {
+            for pack in STARTER_PACKS {
                 let rules = build_starter_pack(pack.id, tc).unwrap();
                 for rule in &rules {
                     assert_actionable_fix(rule, &format!("{tc_name}/pack:{}", pack.id));
