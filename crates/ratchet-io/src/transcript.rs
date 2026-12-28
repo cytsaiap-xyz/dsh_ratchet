@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
-use memchr::memmem::Finder;
+use memchr::memmem::{self, Finder};
 use serde_json::Value;
 
 use crate::paths;
@@ -101,32 +101,14 @@ pub fn parse_stream_actions(bytes: &[u8]) -> Vec<TranscriptAction> {
         parse_line(line, "stream", &mut out);
     }
     if out.is_empty() && bytes.len() <= MAX_DOCUMENT_BYTES {
-        let trimmed = trim_ascii_whitespace(bytes);
-        if trimmed.starts_with(b"{") && contains_bytes(trimmed, b"\"messages\"") {
+        let trimmed = bytes.trim_ascii();
+        if trimmed.starts_with(b"{") && memmem::find(trimmed, b"\"messages\"").is_some() {
             if let Ok(val) = serde_json::from_slice::<Value>(trimmed) {
                 extract_gemini_session(&val, "stream", &mut out);
             }
         }
     }
     out
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = bytes.split_first() {
-        if b.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&b, rest)) = bytes.split_last() {
-        if b.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 /// Builds normalized repo-root path byte needles (canonical and raw) used to
@@ -717,30 +699,6 @@ fn scan_file(path: &Path, budget: u64, scan: &mut TranscriptScan) {
     if scan.bytes_read >= budget && fs::metadata(path).map(|m| m.len() > budget).unwrap_or(false) {
         scan.truncated = true;
     }
-}
-
-/// Fast byte-substring search used to reject lines without tool calls before
-/// running `serde_json::from_slice`.
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else { return true };
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let last_start = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= last_start {
-        match haystack[i..=last_start].iter().position(|&b| b == first) {
-            Some(rel) => {
-                let idx = i + rel;
-                if &haystack[idx..idx + needle.len()] == needle {
-                    return true;
-                }
-                i = idx + 1;
-            }
-            None => return false,
-        }
-    }
-    false
 }
 
 /// The words of which one is a whole JSON string, a key or a value, in every
