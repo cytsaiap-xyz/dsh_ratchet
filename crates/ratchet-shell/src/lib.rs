@@ -2849,8 +2849,6 @@ struct Frame {
     after_group: bool,
     start: usize,
     force_masked: bool,
-    /// The whole script may not run (its launcher was conditional).
-    conditional: bool,
     /// Open `if` / `while` / `until` / `for` / `case` constructs: commands
     /// inside may run zero times, or their status is only tested.
     compound: u32,
@@ -2904,7 +2902,6 @@ impl Frame {
             after_group: false,
             start,
             force_masked,
-            conditional,
             compound: 0,
             fn_pending: false,
             extend_last: false,
@@ -2980,12 +2977,9 @@ impl Frame {
         self.base_ctx().map(|c| Rc::clone(&c.loop_vars)).unwrap_or_default()
     }
 
+    /// The innermost scope. There is always one: the root is taken off only
+    /// where `step` ends the frame.
     fn top(&mut self) -> &mut Ctx {
-        if self.ctxs.is_empty() {
-            let mut root = Ctx::new(Group::Root, 0, self.start);
-            root.conditional = self.conditional;
-            self.ctxs.push(root);
-        }
         let last = self.ctxs.len() - 1;
         &mut self.ctxs[last]
     }
@@ -3000,7 +2994,6 @@ impl Frame {
         !self.cur.started && self.after_group && !out.is_empty()
     }
 
-    /// Records `< file` on the command that reads it.
     /// True when the last command listed runs where a command of this
     /// scope would run now. It does not inside `( cd x && cmd )`, whose
     /// redirect (`( ... ) > file`) is opened outside.
@@ -3012,6 +3005,7 @@ impl Frame {
         }
     }
 
+    /// Records `< file` on the command that reads it.
     fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         if is_ignored_input_file(&source) || self.cur.in_test() {
             return;
@@ -3063,6 +3057,15 @@ impl Frame {
                 opaque.insert(Opaque::CarryLimit);
             }
             push_write_target(targets, target);
+        }
+    }
+
+    /// Counts a redirect; the substitutions in its word start a command.
+    fn note_redirect(&mut self, subs: Vec<String>, out: &mut [SimpleCommand]) {
+        self.cur.redirects += 1;
+        if !subs.is_empty() {
+            self.begin(out);
+            self.cur.subs.extend(subs);
         }
     }
 
@@ -3221,35 +3224,17 @@ impl Frame {
                     self.close_group(Group::Paren, out, opaque);
                     self.after_group = true;
                 }
-                Tok::Redirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
-                }
+                Tok::Redirect(w) => self.note_redirect(w.subs, out),
                 Tok::InputRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_input_file(out, w.text, carry, opaque);
                 }
                 Tok::OutputRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::ReadWriteRedirect(w) => {
-                    self.cur.redirects += 1;
-                    if !w.subs.is_empty() {
-                        self.begin(out);
-                        self.cur.subs.extend(w.subs);
-                    }
+                    self.note_redirect(w.subs, out);
                     self.note_input_file(out, w.text.clone(), carry, opaque);
                     self.note_write_target(out, w.text, carry, opaque);
                 }
@@ -3326,7 +3311,7 @@ impl Frame {
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
         // As the first 0.4.0 build read it, then with what the assignments and the
         // like bind, each within an allowance of its own.
-        let found = if path.contains('$') && !self.ctxs.is_empty() {
+        let found = if path.contains('$') {
             let mut found = bound_paths(&path, &self.vars(false), &mut carry.substitutions, opaque);
             if self.has_set() {
                 for p in bound_paths(&path, &self.vars(true), &mut carry.set_substitutions, opaque) {
@@ -3388,9 +3373,6 @@ impl Frame {
         carry: &mut Carry,
         opaque: &mut BTreeSet<Opaque>,
     ) -> Option<Bound> {
-        if self.ctxs.is_empty() {
-            return None;
-        }
         let vars = self.vars(true);
         // What could not be followed in the value counts where `name` is
         // used, not here; but a spent allowance is the line's.
@@ -3643,15 +3625,8 @@ impl Frame {
             && carry.listed.add(self.source, opaque)
         {
             out.push(SimpleCommand {
-                program: String::new(),
-                program_raw: String::new(),
-                args: Vec::new(),
                 env: merge_env(carry.copy(&base_env, opaque), std::mem::take(&mut cur.env), opaque),
-                text: String::new(),
                 depth,
-                piped: false,
-                status_masked: false,
-                operator_after: None,
                 conditional,
                 write_targets: std::mem::take(&mut cur.write_targets),
                 input_files: std::mem::take(&mut cur.input_files),
@@ -3721,21 +3696,19 @@ impl Frame {
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
             // As the first 0.4.0 build read them, then with what the assignments and
             // the like bind, each within a budget of its own.
-            if !self.ctxs.is_empty() {
-                let ignored = is_ignored_write_target;
-                let has_set = self.has_set();
-                let (trees, targets) = (write_trees.len(), write_targets.len());
-                add_bound_paths(&mut write_trees, (0, trees), &self.vars(false), &mut carry.substitutions, opaque, ignored);
-                if has_set {
-                    add_bound_paths(&mut write_trees, (0, trees), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
-                }
-                for tree in &write_trees[trees..] {
-                    push_write_target(&mut write_targets, tree.clone());
-                }
-                add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(false), &mut carry.substitutions, opaque, ignored);
-                if has_set {
-                    add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
-                }
+            let ignored = is_ignored_write_target;
+            let has_set = self.has_set();
+            let (trees, targets) = (write_trees.len(), write_targets.len());
+            add_bound_paths(&mut write_trees, (0, trees), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+            if has_set {
+                add_bound_paths(&mut write_trees, (0, trees), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
+            }
+            for tree in &write_trees[trees..] {
+                push_write_target(&mut write_targets, tree.clone());
+            }
+            add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+            if has_set {
+                add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
             }
             if is_apply_patch(&program) {
                 // Codex's patch tool, run from the shell: the patch is its
@@ -3771,9 +3744,6 @@ impl Frame {
                 env,
                 text,
                 depth,
-                piped: false,
-                status_masked: false,
-                operator_after: None,
                 conditional,
                 write_targets,
                 write_trees,
@@ -3781,9 +3751,7 @@ impl Frame {
             };
             // `cat "$f"` in `for f in a b`: the files `$f` names too (the
             // `< "$f"` redirects have theirs already).
-            if !self.ctxs.is_empty() {
-                cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
-            }
+            cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
             cmd.input_files = input_files;
             cmd.echoes_status = echoes_status && emitted == 1;
             out.push(cmd);
@@ -3915,7 +3883,7 @@ impl Frame {
         // those values are kept, and the binding is unknown. O(the names
         // and their values, up to MAX_ASSIGNED_VALUES each: a loop's list
         // has no such limit, and the first reading still has it all).
-        let unknown_bound: Vec<(String, Rc<Bound>)> = if unknown_names.is_empty() || self.ctxs.is_empty() {
+        let unknown_bound: Vec<(String, Rc<Bound>)> = if unknown_names.is_empty() {
             Vec::new()
         } else {
             let vars = self.vars(true);
