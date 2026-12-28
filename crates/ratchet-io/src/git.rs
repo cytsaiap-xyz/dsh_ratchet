@@ -594,9 +594,21 @@ fn is_moved_since(_: Option<u64>, _: &std::fs::Metadata) -> bool {
     false
 }
 
+/// `is_moved_since` for a folder. One that got a new file, or lost one, has
+/// both of its times from that, and says nothing.
+#[cfg(unix)]
+fn is_folder_moved_since(started: Option<u64>, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime(), meta.ctime_nsec()) > (meta.mtime(), meta.mtime_nsec()) && is_moved_since(started, meta)
+}
+
+#[cfg(not(unix))]
+fn is_folder_moved_since(_: Option<u64>, _: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Tells the files that got their path after the session started: moved
-/// themselves, or with a folder above them. A folder that got a new file since
-/// has both of its times from that, and says nothing.
+/// themselves, or with a folder above them.
 struct Moves<'a> {
     root: &'a Path,
     started: Option<u64>,
@@ -614,23 +626,16 @@ impl<'a> Moves<'a> {
             || self.has_folder_of(path)
     }
 
-    #[cfg(unix)]
     fn has_folder_of(&self, path: &str) -> bool {
-        use std::os::unix::fs::MetadataExt;
         let Some((folder, _)) = path.rsplit_once('/') else { return false };
         if let Some(known) = self.folders.borrow().get(folder) {
             return *known;
         }
-        let is_moved = std::fs::symlink_metadata(self.root.join(folder)).is_ok_and(|meta| {
-            (meta.ctime(), meta.ctime_nsec()) > (meta.mtime(), meta.mtime_nsec()) && is_moved_since(self.started, &meta)
-        }) || self.has_folder_of(folder);
+        let is_moved = std::fs::symlink_metadata(self.root.join(folder))
+            .is_ok_and(|meta| is_folder_moved_since(self.started, &meta))
+            || self.has_folder_of(folder);
         self.folders.borrow_mut().insert(folder.to_owned(), is_moved);
         is_moved
-    }
-
-    #[cfg(not(unix))]
-    fn has_folder_of(&self, _: &str) -> bool {
-        false
     }
 }
 
