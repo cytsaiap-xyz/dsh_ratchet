@@ -618,12 +618,12 @@ impl RepoFacts for DiskFacts {
 
     fn repo_files(&self, root: &Path) -> Option<Vec<String>> {
         let mut out = Vec::new();
-        let mut path = root.to_path_buf();
-        let mut rel = String::new();
-        if !walk_repo_files_dfs(&mut path, &mut rel, &mut out) {
-            return None;
-        }
-        Some(out)
+        let mut limit = MAX_REPO_INDEX_FILES;
+        let done = probe_files_dfs(&mut root.to_path_buf(), &mut String::new(), &mut limit, &mut |file| {
+            out.push(file);
+            false
+        });
+        done.map(|_| out)
     }
 
     fn probe_files(&self, root: &Path, dir: &str, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
@@ -647,7 +647,7 @@ impl RepoFacts for DiskFacts {
             }
             rel.push_str(dir);
         }
-        probe_files_dfs(&mut path, &mut rel, limit, wanted)
+        probe_files_dfs(&mut path, &mut rel, limit, &mut |file| wanted(&file))
     }
 
     fn read_source_file(&self, root: &Path, rel: &str) -> Option<String> {
@@ -733,9 +733,9 @@ fn names_path(text: &str, leaf: &str, is_dir: bool) -> bool {
     })
 }
 
-/// `walk_repo_files_dfs` that stops at the first file `wanted` accepts
-/// (`Some(true)`), or when it has read `limit` file names (`None`).
-fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+/// Depth-first walk of the repository's files (W108) that stops at the first
+/// one `wanted` accepts (`Some(true)`), or at the one after `limit` (`None`).
+fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, wanted: &mut dyn FnMut(String) -> bool) -> Option<bool> {
     let Ok(entries) = std::fs::read_dir(&*path) else { return Some(false) };
     let mut subdirs: Vec<String> = Vec::new();
     for entry in entries.flatten() {
@@ -751,7 +751,7 @@ fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, want
             }
             *limit -= 1;
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            if wanted(&child) {
+            if wanted(child) {
                 return Some(true);
             }
         }
@@ -771,43 +771,6 @@ fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, want
         }
     }
     Some(false)
-}
-
-/// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
-/// is exceeded.
-fn walk_repo_files_dfs(path: &mut PathBuf, rel: &mut String, out: &mut Vec<String>) -> bool {
-    let Ok(entries) = std::fs::read_dir(&*path) else { return true };
-    let mut subdirs: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        if kind.is_dir() {
-            if !REPO_INDEX_SKIP_DIRS.contains(&name.as_str()) {
-                subdirs.push(name);
-            }
-        } else if kind.is_file() {
-            if out.len() >= MAX_REPO_INDEX_FILES {
-                return false;
-            }
-            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            out.push(child);
-        }
-    }
-    for name in subdirs {
-        path.push(&name);
-        let prev_len = rel.len();
-        if !rel.is_empty() {
-            rel.push('/');
-        }
-        rel.push_str(&name);
-        let ok = walk_repo_files_dfs(path, rel, out);
-        rel.truncate(prev_len);
-        path.pop();
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
 /// Extracts `KEY=...` environment variable names from `.env.example` /

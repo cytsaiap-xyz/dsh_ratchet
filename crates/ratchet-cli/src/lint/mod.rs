@@ -83,21 +83,6 @@ pub struct LintOptions {
     pub no_baseline: bool,
 }
 
-/// Extended options for `ratchet lint`, including `--all` (`show_all_prose`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LintRunOptions {
-    pub paths: Vec<PathBuf>,
-    pub format: Format,
-    pub strict: bool,
-    /// See `LintOptions::root`.
-    pub root: Option<PathBuf>,
-    /// When false (the default), non-enforceable prose W102 warnings are
-    /// collapsed into a summary line in text output.
-    pub show_all_prose: bool,
-    /// See `LintOptions::no_baseline`.
-    pub no_baseline: bool,
-}
-
 /// How `ratchet lint` prints its report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {
@@ -116,7 +101,7 @@ pub enum Format {
 impl Format {
     /// A document another program reads: nothing else goes to stdout, and
     /// notes for a person are not printed.
-    fn is_document(self) -> bool {
+    pub fn is_document(self) -> bool {
         matches!(self, Format::Json | Format::Sarif)
     }
 }
@@ -274,38 +259,34 @@ impl LintReport {
 /// `ratchet lint`: collect, check, print, and return the exit status
 /// (`EXIT_CLEAN` or `EXIT_PROBLEMS`). `Err` (exit 2) only for a path that
 /// does not exist or cannot be read, or a baseline that cannot be read.
-pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
-    let base = LintOptions {
-        paths: options.paths.clone(),
-        json: options.format.is_document(),
-        strict: options.strict,
-        root: options.root.clone(),
-        no_baseline: options.no_baseline,
-    };
-    let input = collect(&base)?;
-    if input.files.is_empty() && !options.format.is_document() {
+///
+/// Without `show_all_prose`, the claims no template knows (W102) are one line
+/// of the text output.
+pub fn run_with_options(options: &LintOptions, format: Format, show_all_prose: bool) -> Result<i32> {
+    let input = collect(options)?;
+    if input.files.is_empty() && !format.is_document() {
         crate::style::errln!(
             "ratchet lint: no guidance files found ({}, {SKILL_FILE_NAME}, .claude/rules/*.md, or .cursor/rules/*.mdc)\n  hint: run `ratchet setup` to configure rules or `ratchet add --list` to browse starter packs",
             ROOT_FILES.join(", ")
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
-    let strict_note = if options.strict { render_strict_note(&report, options.show_all_prose) } else { String::new() };
-    match options.format {
+    let strict_note = if options.strict { render_strict_note(&report, show_all_prose) } else { String::new() };
+    match format {
         // A document is for a program: it is not guarded as a report is,
         // and `out_document` escapes what a log would act on.
         Format::Json => crate::style::out_document(&render_json(&report)),
-        Format::Sarif => crate::style::out_document(&render::render_sarif(&report, options.show_all_prose)),
+        Format::Sarif => crate::style::out_document(&render::render_sarif(&report, show_all_prose)),
         Format::Text => {
             crate::style::guard_report_in_actions();
-            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            crate::style::out_str(&render_text_with_options(&report, show_all_prose));
             crate::style::out_str(&strict_note);
         }
         Format::Github => {
             crate::style::guard_workflow_commands();
-            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            crate::style::out_str(&render_text_with_options(&report, show_all_prose));
             crate::style::out_str(&strict_note);
-            for command in render::render_github_annotations(&report, options.show_all_prose).lines() {
+            for command in render::render_github_annotations(&report, show_all_prose).lines() {
                 crate::style::annotation(command);
             }
         }

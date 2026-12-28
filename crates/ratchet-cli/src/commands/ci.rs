@@ -217,7 +217,8 @@ pub(crate) fn lint_cmd(
     no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, format, strict, root, show_all_prose: all, no_baseline });
+        let options = crate::lint::LintOptions { paths, json: format.is_document(), strict, root, no_baseline };
+        return crate::lint::run_with_options(&options, format, all);
     }
     // A fix prints what it changed before the report; a SARIF document or
     // a run of annotations has no place for that.
