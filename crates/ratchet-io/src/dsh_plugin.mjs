@@ -24,6 +24,18 @@ const inRoot = (path) => {
   return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 };
 
+// A `ratchet` that is gone lets every call run, so say it, once. On stderr:
+// `dsh headless` shows no log of a plugin.
+let told = false;
+const tellMissing = (error) => {
+  if (told || !["ENOENT", "EACCES", "ENOEXEC"].includes(error?.code)) return;
+  told = true;
+  console.error(
+    `ratchet: cannot run ${RATCHET_BIN} (${error.code}), so NO rule is enforced in ${ROOT}. ` +
+      "Install ratchet and run `ratchet sync --harness dsh` there, or take this plugin out of the dsh patch.",
+  );
+};
+
 // The answer of the hook, or null: whatever goes wrong here lets the call run.
 function runRatchet(event, payload, timeout, signal) {
   return new Promise((done) => {
@@ -34,7 +46,10 @@ function runRatchet(event, payload, timeout, signal) {
         { cwd: ROOT, stdio: ["pipe", "pipe", "ignore"], timeout, killSignal: "SIGKILL", signal, windowsHide: true },
       );
       const out = [];
-      child.on("error", () => done(null));
+      child.on("error", (error) => {
+        tellMissing(error);
+        done(null);
+      });
       child.stdout.on("data", (chunk) => out.push(chunk));
       child.on("close", () => {
         try {
@@ -46,7 +61,8 @@ function runRatchet(event, payload, timeout, signal) {
       });
       child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify(payload));
-    } catch {
+    } catch (error) {
+      tellMissing(error);
       done(null);
     }
   });

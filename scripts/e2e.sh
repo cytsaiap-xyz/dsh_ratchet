@@ -1574,6 +1574,7 @@ if command -v node >/dev/null 2>&1; then
   expect_contains "dsh: the message that holds a turn" "message user ratchet string true" "$o"
   expect_contains "dsh: a second instance is silent" "loaded twice allowed" "$o"
   expect_contains "dsh: and answers when the first is gone" "the first gone deny" "$o"
+  expect_contains "dsh: a ratchet that is gone is said once" "no ratchet allowed 0 allowed allowed 1 true" "$o"
   rm -f "$repo13/src/a.ts"
 else
   echo "skip  the dsh plugin (no node)"

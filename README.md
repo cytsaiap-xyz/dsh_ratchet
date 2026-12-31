@@ -74,11 +74,20 @@ Rules support four enforcement levels (`shadow` < `warn` < `ask` < `enforce`):
 ### Install & Update
 
 ```sh
+# Linux and macOS (x86_64, arm64), no Rust needed, SHA-256 verified:
+curl -fsSL https://raw.githubusercontent.com/cytsaiap-xyz/dsh_ratchet/main/scripts/install.sh | sh
+
+# Windows PowerShell (x86_64):
+irm https://raw.githubusercontent.com/cytsaiap-xyz/dsh_ratchet/main/scripts/install.ps1 | iex
+
 # From source (Rust 1.85+):
 cargo install --locked --git https://github.com/cytsaiap-xyz/dsh_ratchet ratchet-cli
+
+# Update to the latest release of this fork:
+ratchet update
 ```
 
-This fork has no prebuilt release yet, so build it from source; run the same command with `--force` to update. `brew install itsthecsguy/tap/ratchet`, `cargo install ratchet-cli` and `cargo binstall ratchet-cli` install the **original**, which has no dsh support. `ratchet update` and `scripts/install.sh` / `install.ps1` look for releases of this fork only, and find none until it makes one (push a `v*` tag).
+Only the install and `ratchet update` use the network; the hooks, `lint` and `check` work offline. `brew install itsthecsguy/tap/ratchet`, `cargo install ratchet-cli` and `cargo binstall ratchet-cli` install the **original**, which has no dsh support.
 
 ### Use it with dsh
 
@@ -88,7 +97,7 @@ ratchet setup --harness dsh                        # or `ratchet sync --harness 
 dsh headless --patch .dsh/ratchet.patch.yml "..."  # the same --patch for every other dsh profile
 ```
 
-dsh (0.4) loads no plugin from a project by itself, hence `--patch`. To leave it out, copy the rows of `.dsh/ratchet.patch.yml` into `~/.dsh/cordis.patch.yml` (`$DSH_HOME` if you set it). The plugin only judges sessions that work in its own project, so rows of several projects can stand there together. `ratchet doctor --harness dsh` checks the files. More in [the guide](docs/GUIDE.md#harness-specific-notes).
+dsh (0.4) loads no plugin from a project by itself, hence `--patch`. To leave it out, copy the rows of `.dsh/ratchet.patch.yml` into `~/.dsh/cordis.patch.yml` (`$DSH_HOME` if you set it). The plugin only judges sessions that work in its own project, so rows of several projects can stand there together. The plugin runs `ratchet` by its absolute path: after moving the binary, run `ratchet sync --harness dsh` again. `ratchet doctor` checks all of it. More in [the guide](docs/GUIDE.md#harness-specific-notes).
 
 ### 1. Typecheck your existing skills
 
@@ -223,7 +232,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace   # unit & integration tests
 cargo build --release                            # target/release/ratchet (~8 MB)
-bash scripts/e2e.sh target/release/ratchet       # 616 end-to-end checks across all 10 harnesses
+bash scripts/e2e.sh target/release/ratchet       # 617 end-to-end checks across all 10 harnesses
 ```
 
 ## License

@@ -4,6 +4,8 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.3 for dsh] - 2026-12-31
+
 This fork (`cytsaiap-xyz/dsh_ratchet`) starts from 0.8.3 of `itsthecsguy/ratchet`.
 
 ### Added

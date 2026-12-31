@@ -221,12 +221,14 @@ jobs:
               exit 1
               ;;
           esac
+          # No generated notes: they could name pull requests and people of the
+          # original repository.
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/ratchet-*.tar.gz \
             artifacts/ratchet-*.zip \
             artifacts/SHA256SUMS.txt \
             --title "Ratchet ${GITHUB_REF_NAME}" \
-            --generate-notes \
+            --notes "Ratchet with support for dsh (DeepSeek Harness), a fork of the original Ratchet. Changes: https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md" \
             "$@"
 
   homebrew:

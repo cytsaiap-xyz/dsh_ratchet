@@ -608,11 +608,11 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
 
     let (out, _, asked) = bash("create.sh", &[("PRERELEASE", "true"), ("GITHUB_REF_NAME", "v0.4.0-rc.1")]);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    assert!(asked.starts_with("release create v0.4.0-rc.1 ") && asked.trim_end().ends_with("--generate-notes --prerelease --latest=false"), "{asked}");
+    assert!(asked.starts_with("release create v0.4.0-rc.1 ") && asked.trim_end().ends_with("/CHANGELOG.md --prerelease --latest=false"), "{asked}");
 
     let (out, _, asked) = bash("create.sh", &[("PRERELEASE", "false"), ("GITHUB_REF_NAME", "v0.4.0")]);
     assert_eq!(out.code, 0, "{}", out.stderr);
-    assert!(asked.trim_end().ends_with("--generate-notes") && !asked.contains("--prerelease") && !asked.contains("--latest"), "{asked}");
+    assert!(asked.trim_end().ends_with("/CHANGELOG.md") && !asked.contains("--generate-notes") && !asked.contains("--prerelease") && !asked.contains("--latest"), "{asked}");
 
     let (out, _, asked) = bash("create.sh", &[("PRERELEASE", ""), ("GITHUB_REF_NAME", "v0.4.0")]);
     assert_ne!(out.code, 0);

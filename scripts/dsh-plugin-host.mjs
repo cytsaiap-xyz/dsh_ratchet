@@ -1,7 +1,7 @@
 // Loads the generated dsh plugin as dsh 0.4 does, and gives it the events,
 // payloads and results dsh gives. Run by scripts/e2e.sh:
 //   node scripts/dsh-plugin-host.mjs <plugin> <project> <another directory>
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const [file, project, elsewhere] = process.argv.slice(2);
@@ -71,3 +71,24 @@ const second = instance();
 console.log("loaded twice", await call(second.on, a, "bash", { command: "npm i" }));
 first.dispose();
 console.log("the first gone", await call(second.on, a, "bash", { command: "npm i" }));
+
+// The same plugin where the `ratchet` it names is gone: calls run, and that is said once.
+const broken = file.replace(/ratchet\.mjs$/, "missing.mjs");
+writeFileSync(broken, readFileSync(file, "utf8").replace(/^const RATCHET_BIN = .*$/m, 'const RATCHET_BIN = "/nonexistent/ratchet";'));
+const said = [];
+console.error = (line) => said.push(line);
+try {
+  const lost = {};
+  (await import(pathToFileURL(broken).href)).apply({
+    on: (name, run) => { lost[name] = run; },
+    effect: (run) => run(),
+    get: () => undefined,
+    logger: { warn: () => {} },
+  });
+  const other = await call(lost, agentOf("dsh-b", elsewhere), "bash", { command: "npm i" });
+  const quiet = said.length;
+  const calls = [await call(lost, a, "bash", { command: "npm i" }), await call(lost, a, "bash", { command: "npm i" })];
+  console.log("no ratchet", other, quiet, calls.join(" "), said.length, said[0]?.includes("NO rule is enforced"));
+} finally {
+  rmSync(broken);
+}

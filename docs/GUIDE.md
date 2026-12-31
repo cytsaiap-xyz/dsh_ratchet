@@ -267,7 +267,9 @@ before: git commit, gh pr create
   - A denied call never runs, and the model gets the reason and the fix. A rule at `ask` denies and points to `ratchet approve`. A finish rule holds the turn with a message to the agent, as often as `max_blocks` says.
   - Only sessions that work in the plugin's project are judged. A call on a remote host is left alone. A subagent's edits and test runs count for the session that started it, and the finish is checked there.
   - `terminal_send` types into a terminal that is open already: what it sends is read as a command, but its result is not, so a test run there is no proof for a finish rule. Run tests with `bash`.
-  - A plugin that cannot start `ratchet` lets the call through, as every hook does. Tested with dsh 0.4.0-rc.2, whose plugin interface may still change.
+  - A plugin that cannot start `ratchet` lets the call through, as every hook does, and says so once on stderr.
+  - The message of a rule at `warn` goes to the log of dsh, which `dsh headless` does not show.
+  - Tested with dsh 0.4.0-rc.2, whose plugin interface may still change.
 - **After an upgrade**: local hooks written by an older version of Ratchet are brought up to date by the first hook of each harness (it says so once, unless that hook is an `--async` one, which cannot speak), and by `ratchet status` and `ratchet doctor --fix`. Committed `--shared` hooks are a team's file and are not rewritten that way: `ratchet doctor` and `ratchet status` say when another version wrote them, and `ratchet sync --shared` rewrites them for you to commit.
 - **OpenCode & Windsurf**: Enforce pre/post tool calls natively; finish/commit rules are checked via `ratchet check` and CI because neither exposes a synchronous stop-blocking hook yet. Windsurf has no event for the start of a session either: its first prompt stands in for it (since 0.8.3), so that what changed before is not taken for the agent's. The text of the prompt is neither used nor kept.
 - **OpenCode versions**: the plugin serves OpenCode 2 and OpenCode 1 from 1.3.4 on. OpenCode 2 does not load the plugin that Ratchet 0.8.1 and earlier wrote, and an OpenCode 1 before 1.3.4 may fail to start with the new one, so after the upgrade run `ratchet sync` in each repository and start a new session. `ratchet doctor` says when the file is an old one.
@@ -280,7 +282,7 @@ before: git commit, gh pr create
 - **`pre-commit` / `prek` (`.pre-commit-hooks.yaml`)**: projects using [`pre-commit`](https://pre-commit.com) or [`prek`](https://github.com/j178/prek) can reference Ratchet directly by release tag with `ratchet-check` (defaults to `--staged`, configurable via `args`) and `ratchet-lint` (configurable via `args`, e.g. `--strict`):
   ```yaml
   repos:
-    - repo: https://github.com/itsthecsguy/ratchet # commit hooks need no dsh support; this fork has no release tag
+    - repo: https://github.com/cytsaiap-xyz/dsh_ratchet
       rev: v0.8.3
       hooks:
         - id: ratchet-check

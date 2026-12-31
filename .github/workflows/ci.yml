@@ -196,8 +196,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      # The release this fork starts from, of the original repository: the fork
-      # has none of its own to compare with. This only downloads.
+      # The release this fork starts from, of the original repository.
+      # This only downloads.
       - name: Install the release this fork starts from next to it
         env:
           RATCHET_VERSION: v0.8.3
