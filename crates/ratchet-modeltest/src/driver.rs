@@ -43,6 +43,11 @@
 //! ```text
 //! opencode run --format json --auto [-m <model>] <task>
 //! ```
+//! DeepSeek Harness, with the model its `headless` profile is set to:
+//! ```text
+//! dsh --profile headless --patch .dsh/ratchet.patch.yml
+//!     --approval-policy never --json -- <task>
+//! ```
 //!
 //! Every child (agent or `setup:` command) is started as the leader of its
 //! own process group, so a timeout kills the agent AND what it started
@@ -149,7 +154,7 @@ pub struct StreamSummary {
 }
 
 /// The legacy hooks file target a spec needs (for `sandbox.rs` before
-/// `HarnessId` wiring; use `Agent::preferred_harness` for all 9 harnesses).
+/// `HarnessId` wiring; use `Agent::preferred_harness` for all 10 harnesses).
 pub fn hook_target(agent: &Agent) -> HookTarget {
     match agent.preferred_harness() {
         Some("claude") => HookTarget::Claude,
@@ -169,6 +174,7 @@ pub fn cli_name(agent: &Agent) -> Option<&str> {
         Agent::Gemini { .. } => Some("gemini"),
         Agent::Copilot { .. } => Some("copilot"),
         Agent::OpenCode { .. } => Some("opencode"),
+        Agent::Dsh => Some("dsh"),
         Agent::Cmd { .. } => None,
         Agent::Custom { config, .. } => Some(config.program.as_str()),
     }
@@ -361,6 +367,14 @@ pub fn agent_command(spec: &ModelSpec, task: &str, sandbox: &Path) -> AgentComma
             args.push(s(task));
             AgentCommand { program: PathBuf::from("opencode"), args, env: empty_env }
         }
+        Agent::Dsh => AgentCommand {
+            program: PathBuf::from("dsh"),
+            // The patch of the sandbox's hooks: dsh loads none by itself.
+            args: ["--profile", "headless", "--patch", ratchet_io::dsh::PATCH_PATH, "--approval-policy", "never", "--json", "--", task]
+                .map(s)
+                .to_vec(),
+            env: empty_env,
+        },
         Agent::Cmd { executable } => AgentCommand {
             program: executable.clone(),
             args: vec![s(task), sandbox.to_string_lossy().into_owned()],
@@ -822,6 +836,34 @@ fn parse_opencode_stream(stdout: &str) -> StreamSummary {
     out
 }
 
+/// `dsh --profile headless --json`: a `status` record ends each step with its
+/// usage, and one `final` record ends the run.
+fn parse_dsh_stream(stdout: &str) -> StreamSummary {
+    let mut out = StreamSummary::default();
+    for m in stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        let text = |at: &str| m.pointer(at).and_then(Value::as_str);
+        match text("/type") {
+            Some("tool_call") => out.tool_calls += 1,
+            Some("status") if text("/phase") == Some("step_end") => {
+                add_opt_u64(&mut out.turns, Some(1));
+                add_opt_u64(&mut out.input_tokens, m.pointer("/usage/inputTokens").and_then(Value::as_u64));
+                add_opt_u64(&mut out.output_tokens, m.pointer("/usage/outputTokens").and_then(Value::as_u64));
+            }
+            Some("final") => {
+                out.finished = true;
+                if text("/reason/kind").is_some_and(|kind| kind != "completed") {
+                    out.error = m
+                        .pointer("/reason/error")
+                        .and_then(extract_error_text)
+                        .or_else(|| text("/reason/kind").map(|kind| format!("dsh ended the run: {kind}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_generic_jsonl(stdout: &str) -> StreamSummary {
     let mut out = StreamSummary { finished: true, ..StreamSummary::default() };
     for m in stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
@@ -898,6 +940,7 @@ pub fn parse_stream_with_format(format: StreamFormat, stdout: &str) -> StreamSum
         StreamFormat::Cursor => parse_cursor_stream(stdout),
         StreamFormat::Copilot => parse_copilot_stream(stdout),
         StreamFormat::OpenCode => parse_opencode_stream(stdout),
+        StreamFormat::Dsh => parse_dsh_stream(stdout),
         StreamFormat::Generic => parse_generic_jsonl(stdout),
     }
 }
@@ -916,6 +959,7 @@ pub fn parse_stream(agent: &Agent, stdout: &str) -> StreamSummary {
         Agent::Cursor { .. } => parse_stream_with_format(StreamFormat::Cursor, stdout),
         Agent::Copilot { .. } => parse_stream_with_format(StreamFormat::Copilot, stdout),
         Agent::OpenCode { .. } => parse_stream_with_format(StreamFormat::OpenCode, stdout),
+        Agent::Dsh => parse_stream_with_format(StreamFormat::Dsh, stdout),
         Agent::Custom { config, .. } => parse_stream_with_format(config.stream_format, stdout),
         Agent::Cmd { .. } => {
             let mut out = StreamSummary { finished: true, ..StreamSummary::default() };
@@ -1268,6 +1312,10 @@ mod tests {
         let c = agent_command(&spec("opencode:anthropic/claude-sonnet-4-5"), "fix bug", Path::new("/s"));
         assert_eq!(c.program, PathBuf::from("opencode"));
         assert_eq!(c.args, ["run", "--format", "json", "--auto", "-m", "anthropic/claude-sonnet-4-5", "fix bug"]);
+        let c = agent_command(&spec("dsh"), "fix bug", Path::new("/s"));
+        assert_eq!(c.program, PathBuf::from("dsh"));
+        assert_eq!(c.args[..4], ["--profile", "headless", "--patch", ".dsh/ratchet.patch.yml"]);
+        assert_eq!(c.args[c.args.len() - 2..], ["--", "fix bug"]);
         let c = agent_command(&spec("opencode"), "fix bug", Path::new("/s"));
         assert_eq!(c.args, ["run", "--format", "json", "--auto", "fix bug"]);
     }
@@ -1431,6 +1479,20 @@ drivers:
         assert_eq!(s.turns, Some(2));
         assert!((s.cost_usd.unwrap() - 0.03).abs() < 1e-9);
         assert_eq!((s.input_tokens, s.output_tokens, s.finished, s.error), (Some(550), Some(120), true, None));
+
+        // DeepSeek Harness
+        let dsh_out = concat!(
+            "{\"type\":\"session\",\"sessionId\":\"s1\",\"cwd\":\"/r\"}\n",
+            "{\"type\":\"tool_call\",\"callId\":\"t1\",\"tool\":\"bash\",\"input\":{\"command\":\"ls\"}}\n",
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":200,\"outputTokens\":20}}\n",
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":2,\"usage\":{\"inputTokens\":300,\"outputTokens\":30}}\n",
+        );
+        let done = "{\"type\":\"final\",\"reason\":{\"kind\":\"completed\"},\"text\":\"done\"}\n";
+        let s = parse_stream(&spec("dsh").agent, &format!("{dsh_out}{done}"));
+        assert_eq!((s.tool_calls, s.turns, s.input_tokens, s.output_tokens, s.finished, s.error), (1, Some(2), Some(500), Some(50), true, None));
+        let failed = "{\"type\":\"final\",\"reason\":{\"kind\":\"error\",\"error\":{\"message\":\"no credit\"}}}\n";
+        assert_eq!(parse_stream(&spec("dsh").agent, failed).error.as_deref(), Some("no credit"));
+        assert!(!parse_stream(&spec("dsh").agent, dsh_out).finished);
 
         // Generic JSONL
         let generic_out = concat!(

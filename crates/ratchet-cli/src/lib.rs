@@ -206,7 +206,7 @@ enum Command {
         /// Write only rules, do not sync harness hooks.
         #[arg(long)]
         no_hooks: bool,
-        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, all, or comma-separated.
+        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, dsh, all, or comma-separated.
         /// Default: auto-detected from existing hooks, repo markers, or PATH.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
@@ -234,7 +234,7 @@ enum Command {
         /// Also generate .github/workflows/ratchet.yml for CI checks.
         #[arg(long)]
         ci: bool,
-        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, all, or comma-separated.
+        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, dsh, all, or comma-separated.
         /// Default: auto-detected from existing hooks, repo markers, or PATH.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
@@ -245,9 +245,9 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Write hooks for detected or selected harnesses (Claude, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, Windsurf).
+    /// Write hooks for detected or selected harnesses (Claude, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, Windsurf, DeepSeek Harness).
     Sync {
-        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, all, or comma-separated.
+        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, dsh, all, or comma-separated.
         /// Default: auto-detected from existing hooks, repo markers, or PATH.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
@@ -286,7 +286,7 @@ enum Command {
         /// Write only rules, do not sync harness hooks.
         #[arg(long)]
         no_hooks: bool,
-        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, all, or comma-separated.
+        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, dsh, all, or comma-separated.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
     },
@@ -313,7 +313,7 @@ enum Command {
         /// Write rules only, do not sync harness hooks.
         #[arg(long)]
         no_hooks: bool,
-        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, all, or comma-separated.
+        /// Which harness gets hooks: claude, antigravity, codex, cursor, gemini, amp, copilot, opencode, windsurf, dsh, all, or comma-separated.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
     },

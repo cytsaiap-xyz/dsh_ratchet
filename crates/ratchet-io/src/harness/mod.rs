@@ -1,8 +1,8 @@
-//! Unified 9-harness adapter registry (`HarnessId`, `HarnessCapabilities`,
+//! Unified 10-harness adapter registry (`HarnessId`, `HarnessCapabilities`,
 //! `HarnessAdapter`) and shared JSON hook-file engine (`json_store`).
 //!
 //! Dispatches hook sync, sandbox sync, removal, stamp/binary inspection, and
-//! repository marker detection uniformly across all 9 supported coding agent
+//! repository marker detection uniformly across all 10 supported coding agent
 //! harnesses without duplicating per-harness match ladders in downstream
 //! crates (`ratchet-cli`, `ratchet-hook`, `ratchet-modeltest`).
 
@@ -16,7 +16,7 @@ use ratchet_core::types::Plan;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::SyncReport;
-use crate::{amp, antigravity, codex, copilot, cursor, gemini, opencode, paths, settings, windsurf};
+use crate::{amp, antigravity, codex, copilot, cursor, dsh, gemini, opencode, paths, settings, windsurf};
 
 use json_store::file_has_shared_hooks;
 
@@ -33,6 +33,7 @@ pub enum HarnessId {
     Copilot,
     OpenCode,
     Windsurf,
+    Dsh,
 }
 
 /// Lifecycle hook capabilities supported natively by a harness.
@@ -49,8 +50,8 @@ pub struct HarnessCapabilities {
 }
 
 impl HarnessId {
-    /// All 9 supported harnesses in canonical order.
-    pub const ALL: [HarnessId; 9] = [
+    /// All 10 supported harnesses in canonical order.
+    pub const ALL: [HarnessId; 10] = [
         HarnessId::Claude,
         HarnessId::Antigravity,
         HarnessId::Codex,
@@ -60,6 +61,7 @@ impl HarnessId {
         HarnessId::Copilot,
         HarnessId::OpenCode,
         HarnessId::Windsurf,
+        HarnessId::Dsh,
     ];
 
     /// Canonical lowercase CLI identifier (`--harness <id>`).
@@ -74,6 +76,7 @@ impl HarnessId {
             HarnessId::Copilot => "copilot",
             HarnessId::OpenCode => "opencode",
             HarnessId::Windsurf => "windsurf",
+            HarnessId::Dsh => "dsh",
         }
     }
 
@@ -89,6 +92,7 @@ impl HarnessId {
             HarnessId::Copilot => "GitHub Copilot CLI",
             HarnessId::OpenCode => "OpenCode",
             HarnessId::Windsurf => "Windsurf",
+            HarnessId::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -104,6 +108,7 @@ impl HarnessId {
             "copilot" | "github-copilot" | "copilot-cli" | "gh-copilot" => Some(HarnessId::Copilot),
             "opencode" | "open-code" => Some(HarnessId::OpenCode),
             "windsurf" | "cascade" | "codeium" => Some(HarnessId::Windsurf),
+            "dsh" | "deepseek" | "deepseek-harness" | "dsh-cli" => Some(HarnessId::Dsh),
             _ => None,
         }
     }
@@ -240,10 +245,14 @@ impl fmt::Display for HarnessId {
     }
 }
 
-/// Uniform adapter interface implemented for all 9 harnesses.
+/// Uniform adapter interface implemented for all 10 harnesses.
 pub trait HarnessAdapter: Sync {
     fn id(&self) -> HarnessId;
     fn hooks_rel_path(&self) -> &'static str;
+    /// A second local file that `sync_in` writes next to the hooks file.
+    fn companion_rel_path(&self) -> Option<&'static str> {
+        None
+    }
     fn repo_markers(&self) -> &'static [&'static str];
     fn path_binaries(&self) -> &'static [&'static str];
     fn capabilities(&self) -> HarnessCapabilities;
@@ -306,10 +315,11 @@ pub fn adapter(id: HarnessId) -> &'static dyn HarnessAdapter {
         HarnessId::Copilot => &COPILOT_ADAPTER,
         HarnessId::OpenCode => &OPENCODE_ADAPTER,
         HarnessId::Windsurf => &WINDSURF_ADAPTER,
+        HarnessId::Dsh => &DSH_ADAPTER,
     }
 }
 
-/// All 9 harness adapters in canonical order.
+/// All 10 harness adapters in canonical order.
 pub fn all() -> &'static [&'static dyn HarnessAdapter] {
     &ALL_ADAPTERS
 }
@@ -339,6 +349,7 @@ struct AmpAdapter;
 struct CopilotAdapter;
 struct OpenCodeAdapter;
 struct WindsurfAdapter;
+struct DshAdapter;
 
 /// An adapter that leaves a hooks file alone when a symbolic link takes it
 /// out of the repository (`paths::leaves_root`).
@@ -353,7 +364,8 @@ struct Guarded<A>(A);
 
 impl<A: HarnessAdapter> Guarded<A> {
     fn local(&self, root: &Path) -> Result<()> {
-        paths::refuse_link_out(root, self.0.hooks_rel_path())
+        paths::refuse_link_out(root, self.0.hooks_rel_path())?;
+        self.0.companion_rel_path().map_or(Ok(()), |rel| paths::refuse_link_out(root, rel))
     }
 
     fn shared(&self, root: &Path) -> Result<()> {
@@ -364,6 +376,7 @@ impl<A: HarnessAdapter> Guarded<A> {
 impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
     fn id(&self) -> HarnessId { self.0.id() }
     fn hooks_rel_path(&self) -> &'static str { self.0.hooks_rel_path() }
+    fn companion_rel_path(&self) -> Option<&'static str> { self.0.companion_rel_path() }
     fn repo_markers(&self) -> &'static [&'static str] { self.0.repo_markers() }
     fn path_binaries(&self) -> &'static [&'static str] { self.0.path_binaries() }
     fn capabilities(&self) -> HarnessCapabilities { self.0.capabilities() }
@@ -420,8 +433,9 @@ static AMP_ADAPTER: Guarded<AmpAdapter> = Guarded(AmpAdapter);
 static COPILOT_ADAPTER: Guarded<CopilotAdapter> = Guarded(CopilotAdapter);
 static OPENCODE_ADAPTER: Guarded<OpenCodeAdapter> = Guarded(OpenCodeAdapter);
 static WINDSURF_ADAPTER: Guarded<WindsurfAdapter> = Guarded(WindsurfAdapter);
+static DSH_ADAPTER: Guarded<DshAdapter> = Guarded(DshAdapter);
 
-static ALL_ADAPTERS: [&'static dyn HarnessAdapter; 9] = [
+static ALL_ADAPTERS: [&'static dyn HarnessAdapter; 10] = [
     &CLAUDE_ADAPTER,
     &ANTIGRAVITY_ADAPTER,
     &CODEX_ADAPTER,
@@ -431,6 +445,7 @@ static ALL_ADAPTERS: [&'static dyn HarnessAdapter; 9] = [
     &COPILOT_ADAPTER,
     &OPENCODE_ADAPTER,
     &WINDSURF_ADAPTER,
+    &DSH_ADAPTER,
 ];
 
 const FULL_CAPS: HarnessCapabilities = HarnessCapabilities {
@@ -801,6 +816,42 @@ impl HarnessAdapter for WindsurfAdapter {
     }
 }
 
+impl HarnessAdapter for DshAdapter {
+    fn id(&self) -> HarnessId { HarnessId::Dsh }
+    fn hooks_rel_path(&self) -> &'static str { dsh::HOOKS_PATH }
+    fn companion_rel_path(&self) -> Option<&'static str> { Some(dsh::PATCH_PATH) }
+    fn repo_markers(&self) -> &'static [&'static str] { &[".dsh"] }
+    fn path_binaries(&self) -> &'static [&'static str] { &["dsh"] }
+    fn capabilities(&self) -> HarnessCapabilities { FULL_CAPS }
+    fn detect_in_repo(&self, root: &Path) -> Vec<&'static str> {
+        detect_markers(root, &[(".dsh", true)])
+    }
+    fn sync_in(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
+        dsh::sync_in(root, plan, bin, state_dir)
+    }
+    fn sync_for_sandbox(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
+        dsh::sync_for_sandbox(root, plan, bin, state_dir)
+    }
+    fn remove_in(&self, root: &Path, state_dir: &Path) -> Result<bool> {
+        dsh::remove_in(root, state_dir)
+    }
+    fn stamp(&self, root: &Path) -> Result<Option<String>> {
+        dsh::stamp(root)
+    }
+    fn installed_binaries(&self, root: &Path) -> Vec<String> {
+        dsh::installed_binaries(root)
+    }
+    fn local_hooks_differ(&self, root: &Path, plan: &Plan) -> bool {
+        dsh::differs(root, plan)
+    }
+    fn created_by_ratchet(&self, root: &Path) -> bool {
+        dsh::created_by_ratchet(root)
+    }
+    fn post_sync_note(&self) -> Option<&'static str> {
+        Some(dsh::POST_SYNC_NOTE)
+    }
+}
+
 /// Brings the local hooks of `adapter` up to date when another version of
 /// this binary wrote them: the stamp is `expected` (it covers the rules, not
 /// the binary), every handler names the file `bin` is, and the block is
@@ -868,6 +919,7 @@ checks:
         assert_eq!(HarnessId::parse("gemini-cli"), Some(HarnessId::Gemini));
         assert_eq!(HarnessId::parse("github-copilot"), Some(HarnessId::Copilot));
         assert_eq!(HarnessId::parse("open-code"), Some(HarnessId::OpenCode));
+        assert_eq!(HarnessId::parse("DeepSeek-Harness"), Some(HarnessId::Dsh));
         assert_eq!(HarnessId::parse("unknown"), None);
 
         assert_eq!(HarnessId::parse_list("all").unwrap(), HarnessId::ALL.to_vec());
@@ -880,10 +932,10 @@ checks:
     }
 
     #[test]
-    fn all_nine_adapters_sync_sandbox_inspect_and_remove_cleanly() {
+    fn all_ten_adapters_sync_sandbox_inspect_and_remove_cleanly() {
         let plan = sample_plan();
         let expected_stamp = hook_stamp(&plan);
-        assert_eq!(all().len(), 9);
+        assert_eq!(all().len(), 10);
 
         for &a in all() {
             let id = a.id();
@@ -913,7 +965,8 @@ checks:
                 assert!(
                     text.contains("SessionStart")
                         || text.contains("sessionStart")
-                        || text.contains("session.start"),
+                        || text.contains("session.start")
+                        || text.contains("agent/created"),
                     "{id}: sandbox sync must install SessionStart hook:\n{text}"
                 );
             } else {
@@ -927,7 +980,7 @@ checks:
     }
 
     #[test]
-    fn all_nine_adapters_register_read_tool_fail_closed_and_command_check_hooks() {
+    fn all_ten_adapters_register_read_tool_fail_closed_and_command_check_hooks() {
         let read_yaml = r#"ratchet: 1
 checks:
   - id: no-read-secrets
@@ -962,6 +1015,7 @@ checks:
                 HarnessId::Copilot => assert!(text.contains("preToolUse"), "{text}"),
                 HarnessId::OpenCode => assert!(text.contains("tool.execute.before"), "{text}"),
                 HarnessId::Windsurf => assert!(text.contains("pre_read_code"), "{text}"),
+                HarnessId::Dsh => assert!(text.contains("tools/pre-execute"), "{text}"),
             }
         }
 
@@ -1009,6 +1063,7 @@ checks:
                 HarnessId::Copilot => assert!(text.contains("preToolUse"), "{text}"),
                 HarnessId::OpenCode => assert!(text.contains("tool.execute.before"), "{text}"),
                 HarnessId::Windsurf => assert!(text.contains("pre_mcp_tool_use"), "{text}"),
+                HarnessId::Dsh => assert!(text.contains("tools/pre-execute"), "{text}"),
             }
         }
     }

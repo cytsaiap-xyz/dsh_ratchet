@@ -364,11 +364,13 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan, hook_record
                     }
                 }
             }
-            // Gemini CLI stream-json `{"type":"tool_result","tool_id":...,"status":"success"|"error",...}`.
+            // Gemini CLI stream-json `{"type":"tool_result","tool_id":...,"status":"success"|"error",...}`,
+            // and dsh `{"type":"tool_result","callId":...,"status":"completed"|"error","result":...}`.
             Some("tool_result") => {
                 if let Some(id) = val
                     .get("tool_id")
                     .or_else(|| val.get("tool_use_id"))
+                    .or_else(|| val.get("callId"))
                     .or_else(|| val.get("id"))
                     .and_then(Value::as_str)
                 {
@@ -379,6 +381,7 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan, hook_record
                         let text = [
                             val.get("output").map(value_text).unwrap_or_default(),
                             val.get("error").map(value_text).unwrap_or_default(),
+                            val.get("result").map(value_text).unwrap_or_default(),
                             tool_result_text(&val),
                         ]
                         .join("\n");
@@ -496,6 +499,15 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan, hook_record
                 }
                 push_json(&mut unblocked_buf, val);
                 if val.get("subtype").and_then(Value::as_str) == Some("completed") {
+                    push_json(&mut confirmed_buf, val);
+                }
+            } else if let Some(id) = val.get("callId").and_then(Value::as_str) {
+                // dsh: the outcome is in the `tool_result` of the same id.
+                if denied_ids.contains(id) {
+                    continue;
+                }
+                push_json(&mut unblocked_buf, val);
+                if ok_ids.contains(id) {
                     push_json(&mut confirmed_buf, val);
                 }
             } else {
@@ -1041,6 +1053,18 @@ checks:
         std::fs::write(sb.logs.join("stream.jsonl"), opencode_stream).unwrap();
         let hits = observe_stream_actions(&sb, &plan, true);
         assert!(!hits.contains_key("pnpm-only"), "denied opencode tool_use must be skipped: {hits:?}");
+        assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
+
+        // Case 9: dsh `tool_call` and the `tool_result` of its `callId`.
+        let dsh_stream = concat!(
+            "{\"type\":\"tool_call\",\"callId\":\"t1\",\"tool\":\"bash\",\"input\":{\"command\":\"npm i\"}}\n",
+            "{\"type\":\"tool_result\",\"callId\":\"t1\",\"status\":\"error\",\"result\":\"Error: ratchet: blocked `npm i`\"}\n",
+            "{\"type\":\"tool_call\",\"callId\":\"t2\",\"tool\":\"write\",\"input\":{\"file_path\":\".env\"}}\n",
+            "{\"type\":\"tool_result\",\"callId\":\"t2\",\"status\":\"completed\",\"result\":\"ok\"}\n",
+        );
+        std::fs::write(sb.logs.join("stream.jsonl"), dsh_stream).unwrap();
+        let hits = observe_stream_actions(&sb, &plan, true);
+        assert!(!hits.contains_key("pnpm-only"), "denied dsh call must be skipped: {hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
         sandbox::remove_dir(&dir);

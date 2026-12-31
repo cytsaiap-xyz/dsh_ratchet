@@ -1458,7 +1458,7 @@ o="$(cd "$repo12" && "$bin" git-hook status 2>&1)"
 expect_contains "setup installed git pre-commit hook" "installed" "$o"
 
 # ---------------------------------------------------------------------------
-echo "== universal 9 harnesses (Gemini, Amp, Copilot, OpenCode, Windsurf) & test --list-models"
+echo "== universal 10 harnesses (Gemini, Amp, Copilot, OpenCode, Windsurf, dsh) & test --list-models"
 repo13="$work/repo13"
 mkdir -p "$repo13"
 (cd "$repo13" && git init -q -b main)
@@ -1481,13 +1481,15 @@ for rel in \
   .amp/plugins/ratchet.ts \
   .github/hooks/ratchet.json \
   .opencode/plugins/ratchet.ts \
-  .windsurf/hooks.json; do
+  .windsurf/hooks.json \
+  .dsh/plugins/ratchet.mjs \
+  .dsh/ratchet.patch.yml; do
   check "harness all created $rel" test -f "$repo13/$rel"
 done
-# Default setup enforces immediately across all 9 harnesses — no promote step needed!
+# Default setup enforces immediately across all 10 harnesses — no promote step needed!
 check "setup --harness all enforced pnpm-only by default" grep -q 'level: enforce' "$repo13/.ratchet/checks.yaml"
 o="$(cd "$repo13" && "$bin" doctor --json)"; c=$?
-expect_code "doctor --json clean across all 9 harnesses" 0 "$c" "$o"
+expect_code "doctor --json clean across all 10 harnesses" 0 "$c" "$o"
 expect_contains "doctor --json ok:true" '"ok":true' "$(printf '%s' "$o" | tr -d ' \n')"
 
 # Gemini CLI hook (BeforeTool deny + allow -> exit 0 JSON)
@@ -1559,6 +1561,24 @@ expect_contains "windsurf deny explains pnpm-only on stderr" "pnpm-only" "$err"
 out="$(printf '{"agent_action_name":"pre_run_command","trajectory_id":"ws1","tool_info":{"command_line":"pnpm add zod","cwd":"%s"}}' "$repo13" | (cd "$repo13" && "$bin" hook pre_run_command --harness windsurf) 2>"$work/stderr")"; code=$?
 expect_code "windsurf pre_run_command allow exits 0" 0 "$code" "$out"
 
+# dsh: the plugin itself, with the events, payloads and results dsh 0.4 gives it.
+if command -v node >/dev/null 2>&1; then
+  o="$(node "$(dirname "$0")/dsh-plugin-host.mjs" "$repo13/.dsh/plugins/ratchet.mjs" "$repo13" "$work" 2>&1)"; c=$?
+  expect_code "the dsh plugin loads" 0 "$c" "$o"
+  expect_contains "dsh plugin events" "events agent/created,agent/turn-stopping,tools/post-execute,tools/pre-execute" "$o"
+  expect_contains "dsh: npm and .env denied, pnpm allowed" "calls deny allowed deny" "$o"
+  expect_contains "dsh: other projects and hosts are left alone" "not ours allowed allowed" "$o"
+  expect_contains "dsh: an untested change holds the turn" "untested held" "$o"
+  expect_contains "dsh: a failed test holds the turn" "failed held" "$o"
+  expect_contains "dsh: a subagent's test counts for its session" "tested by a subagent ended ended" "$o"
+  expect_contains "dsh: the message that holds a turn" "message user ratchet string true" "$o"
+  expect_contains "dsh: a second instance is silent" "loaded twice allowed" "$o"
+  expect_contains "dsh: and answers when the first is gone" "the first gone deny" "$o"
+  rm -f "$repo13/src/a.ts"
+else
+  echo "skip  the dsh plugin (no node)"
+fi
+
 # ratchet test --list-models (+ --json + .ratchet/models.yaml)
 cat > "$repo13/.ratchet/models.yaml" <<'EOF'
 aliases:
@@ -1580,8 +1600,8 @@ expect_contains "test --list-models --json includes custom alias" '"name":"my-co
 rm -f "$repo13/.ratchet/models.yaml"
 
 o="$(rt13 uninstall)"; c=$?
-expect_code "uninstall cleans all 9 harnesses" 0 "$c" "$o"
-expect_empty "9-harness repo tree is clean after uninstall" "$(cd "$repo13" && git status --porcelain)"
+expect_code "uninstall cleans all 10 harnesses" 0 "$c" "$o"
+expect_empty "10-harness repo tree is clean after uninstall" "$(cd "$repo13" && git status --porcelain)"
 
 echo
 echo "e2e: $pass passed, $fail failed"

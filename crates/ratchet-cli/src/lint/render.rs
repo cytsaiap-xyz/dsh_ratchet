@@ -304,7 +304,7 @@ pub fn render_sarif(report: &LintReport, show_all_prose: bool) -> String {
                 "driver": {
                     "name": "ratchet",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/itsthecsguy/ratchet",
+                    "informationUri": "https://github.com/cytsaiap-xyz/dsh_ratchet",
                     "rules": rules,
                 }
             },

@@ -4,6 +4,15 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+This fork (`cytsaiap-xyz/dsh_ratchet`) starts from 0.8.3 of `itsthecsguy/ratchet`.
+
+### Added
+- **dsh (DeepSeek Harness) is the tenth harness.** `ratchet setup` and `ratchet sync --harness dsh` write a dsh plugin and a patch file that loads it. Shell commands, writes, patches, reads and MCP calls are judged before they run, and a finish rule holds the turn. `ratchet doctor`, `uninstall`, `lint` (`.dsh/skills`) and `ratchet test --models dsh` know it too.
+
+### Changed
+- `ratchet update` and the installers look for releases of this fork, as a release of the original would remove the dsh support.
+- The release workflow no longer publishes to the original's Homebrew tap and crates.io from this fork.
+
 ## [0.8.3] - 2026-12-28
 
 Finish rules hold in more of the cases where they used to be skipped, and the GitHub check no longer downloads the whole history of a large repository.

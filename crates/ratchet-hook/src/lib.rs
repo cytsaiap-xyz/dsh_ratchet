@@ -23,6 +23,7 @@ pub mod antigravity;
 pub mod codex;
 pub mod copilot;
 pub mod cursor;
+pub mod dsh;
 pub mod gemini;
 pub mod opencode;
 pub mod windsurf;
@@ -201,7 +202,7 @@ mod tests {
         assert!(!supports_native_ask(Harness::Gemini));
 
         // Strict-JSON harnesses emit valid JSON on fail-open; Antigravity/Claude/Codex/Copilot/Windsurf stay silent.
-        for harness in [Harness::Gemini, Harness::Amp, Harness::OpenCode, Harness::Cursor] {
+        for harness in [Harness::Gemini, Harness::Amp, Harness::OpenCode, Harness::Cursor, Harness::Dsh] {
             let pre = runtime::fail_open_output(HookEventName::PreToolUse, harness);
             assert_eq!(pre.exit_code, 0);
             assert!(

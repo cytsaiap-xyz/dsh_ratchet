@@ -108,6 +108,7 @@ const GUARDED: &[&str] = &[
     ".claude/skills/**",
     ".codex/skills/**",
     ".cursor/skills/**",
+    ".dsh/skills/**",
     ".gemini/skills/**",
     ".github/skills/**",
     ".opencode/skills/**",
@@ -122,6 +123,8 @@ const GUARDED: &[&str] = &[
     ".github/hooks/ratchet.json",
     ".amp/plugins/ratchet.ts",
     ".opencode/plugins/ratchet.ts",
+    ".dsh/plugins/ratchet.mjs",
+    ".dsh/ratchet.patch.yml",
 ];
 
 /// The rules that guidance made of `texts` gives with the toolchain `tc`.

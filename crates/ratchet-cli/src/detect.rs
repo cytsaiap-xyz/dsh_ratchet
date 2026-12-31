@@ -51,7 +51,7 @@ pub struct GuidanceFile {
 
 /// Classifies a repo-relative path as a guidance file, delegating eligibility
 /// to `ratchet_io::skills::classify_guidance` (the single source of truth
-/// across all 9 harnesses).
+/// across all 10 harnesses).
 pub fn classify_guidance(path: &str) -> Option<GuidanceKind> {
     ratchet_io::skills::classify_guidance(path)?;
     let path = path.trim_start_matches("./");
@@ -593,6 +593,7 @@ mod tests {
             (".gemini/skills/x/SKILL.md", Some(Skill)),
             (".amp/skills/x/SKILL.md", Some(Skill)),
             (".opencode/skills/x/SKILL.md", Some(Skill)),
+            (".dsh/skills/x/SKILL.md", Some(Skill)),
             ("skills/pdf/SKILL.md", Some(Skill)),
             ("docs/SKILL.md", None),
             ("CLAUDE.md", Some(ClaudeMd)),

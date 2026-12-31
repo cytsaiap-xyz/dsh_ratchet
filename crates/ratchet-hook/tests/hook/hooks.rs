@@ -3668,7 +3668,7 @@ fn repeat_deny_escalates_and_self_correction_is_counted_once() {
 
 // ---------------------------------------------------------------------------
 // Gaps 1, 2, 5, 6: Shell writes, on_opaque & fail_closed, read/tool rules
-// across all 9 harnesses, pre-write content scan, and Stop ArtifactCheck::Command
+// across all 10 harnesses, pre-write content scan, and Stop ArtifactCheck::Command
 // ---------------------------------------------------------------------------
 
 fn custom_repo(name: &str, checks_yaml: &str) -> PathBuf {
@@ -3964,6 +3964,7 @@ checks:
         (HarnessId::Copilot, Some("reason")),
         (HarnessId::Amp, Some("userMessage")),
         (HarnessId::OpenCode, Some("reason")),
+        (HarnessId::Dsh, Some("reason")),
         // Its hook runs after the turn and cannot hold it.
         (HarnessId::Windsurf, Some("")),
     ];
@@ -3995,7 +3996,7 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
 }
 
 #[test]
-fn gap5_read_and_tool_rules_work_across_all_nine_harnesses() {
+fn gap5_read_and_tool_rules_work_across_all_ten_harnesses() {
     let yaml = r#"ratchet: 1
 checks:
   - id: no-read-secrets
@@ -4258,6 +4259,29 @@ checks:
     let out = ratchet_hook::handle_event("pre_mcp_tool_use", &serde_json::to_vec(&ws_tool).unwrap(), &ws_opts);
     assert_eq!(out.exit_code, 2, "{out:?}");
     assert!(out.stderr.contains("no-prod-mcp"), "{}", out.stderr);
+
+    // 10. dsh
+    let dsh_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Dsh, ..Default::default() };
+    let elsewhere = std::env::temp_dir();
+    for (tool, arguments, work, denied) in [
+        ("read", json!({ "file_path": env_abs }), &dir, true),
+        ("str_replace_editor", json!({ "command": "view", "path": ".env" }), &dir, true),
+        ("grep", json!({ "pattern": "KEY", "path": ".env" }), &dir, true),
+        ("read", json!({ "file_path": safe_abs }), &dir, false),
+        ("grep", json!({ "pattern": "KEY" }), &dir, false),
+        ("mcp__prod__sql", json!({ "query": "DROP TABLE d" }), &dir, true),
+        ("mcp__prod__sql", json!({ "query": "SELECT 1" }), &dir, false),
+        ("bash", json!({ "command": "npm i", "workdir": "/" }), &dir, true),
+        ("bash", json!({ "command": "npm i" }), &elsewhere, true),
+        ("pwsh", json!({ "command": "npm i" }), &dir, true),
+        ("terminal_send", json!({ "sessionId": "t", "text": "npm i" }), &dir, true),
+        ("bash", json!({ "command": "pnpm i" }), &dir, false),
+    ] {
+        let payload = json!({ "sessionId": "s-dsh", "cwd": dir, "dir": work, "tool": tool, "arguments": arguments });
+        let out = ratchet_hook::handle_event("tools/pre-execute", &serde_json::to_vec(&payload).unwrap(), &dsh_opts);
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["decision"] == "deny", denied, "{payload}: {v}");
+    }
 }
 
 #[test]

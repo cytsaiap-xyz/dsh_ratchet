@@ -2,7 +2,7 @@
 
 ## Scope
 
-Ratchet executes as a local CLI and tool-call hook binary invoked by coding agents (Claude Code, Antigravity, Codex CLI, Cursor, Gemini CLI, Amp, GitHub Copilot CLI, OpenCode, Windsurf) and Git/CI hooks. Security-relevant areas include:
+Ratchet executes as a local CLI and tool-call hook binary invoked by coding agents (Claude Code, Antigravity, Codex CLI, Cursor, Gemini CLI, Amp, GitHub Copilot CLI, OpenCode, Windsurf, dsh) and Git/CI hooks. Security-relevant areas include:
 
 - **Shell command parsing and rule bypasses** (`crates/ratchet-shell`, `crates/ratchet-core/src/action.rs`) where a denied command could slip past a `when: run` rule
 - **Path traversal or write-rule bypasses** (`crates/ratchet-io/src/paths.rs`, `crates/ratchet-core/src/action.rs`)

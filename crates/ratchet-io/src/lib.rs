@@ -14,6 +14,7 @@ pub mod branch;
 pub mod codex;
 pub mod copilot;
 pub mod cursor;
+pub mod dsh;
 pub mod gemini;
 pub mod git;
 pub mod githook;

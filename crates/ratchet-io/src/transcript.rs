@@ -865,6 +865,14 @@ fn extract_from_value(val: &Value, fallback_session: &str, out: &mut Vec<Transcr
         }
     }
 
+    // dsh `{"type":"tool_call","callId":...,"tool":"bash","input":{...}}`
+    if rec_type == "tool_call" {
+        if let Some(name) = obj.get("tool").and_then(Value::as_str) {
+            push_classified(name, obj.get("input").unwrap_or(&Value::Null), session_id, timestamp.as_deref(), out);
+            return;
+        }
+    }
+
     // 1. Claude Code / Cursor assistant message: `message.content[]` where `type == "tool_use"`.
     if let Some(content) = obj.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) {
         for item in content {
@@ -1309,6 +1317,18 @@ mod tests {
                 kind: TranscriptActionKind::Write { tool: "Write".into(), file_path: "/repo/.env".into() },
             }
         );
+    }
+
+    #[test]
+    fn parses_dsh_stream_tool_calls() {
+        let stream = concat!(
+            "{\"type\":\"tool_call\",\"callId\":\"1\",\"tool\":\"bash\",\"input\":{\"command\":\"npm ci\"}}\n",
+            "{\"type\":\"tool_result\",\"callId\":\"1\",\"tool\":\"bash\"}\n",
+            "{\"type\":\"tool_call\",\"callId\":\"2\",\"tool\":\"write\",\"input\":{\"file_path\":\".env\"}}\n"
+        );
+        let kinds: Vec<TranscriptActionKind> = parse_stream_actions(stream.as_bytes()).into_iter().map(|a| a.kind).collect();
+        assert_eq!(kinds.len(), 2, "{kinds:?}");
+        assert!(format!("{:?}", kinds[0]).contains("npm ci") && format!("{:?}", kinds[1]).contains(".env"), "{kinds:?}");
     }
 
     #[test]

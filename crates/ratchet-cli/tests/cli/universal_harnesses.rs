@@ -1,9 +1,9 @@
-//! Integration tests for universal 9-harness support, unified guidance
+//! Integration tests for universal 10-harness support, unified guidance
 //! discovery, and `ratchet test --list-models` (+ `.ratchet/models.yaml`).
 
 use crate::common::TestRepo;
 
-const ALL_NINE_HOOK_FILES: [&str; 9] = [
+const ALL_HOOK_FILES: [&str; 11] = [
     ".claude/settings.local.json",
     ".agents/hooks.json",
     ".codex/hooks.json",
@@ -13,11 +13,13 @@ const ALL_NINE_HOOK_FILES: [&str; 9] = [
     ".github/hooks/ratchet.json",
     ".opencode/plugins/ratchet.ts",
     ".windsurf/hooks.json",
+    ".dsh/plugins/ratchet.mjs",
+    ".dsh/ratchet.patch.yml",
 ];
 
 #[test]
-fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
-    let repo = TestRepo::new("universal", "all-nine");
+fn setup_sync_doctor_off_on_and_uninstall_across_all_ten_harnesses() {
+    let repo = TestRepo::new("universal", "all-ten");
     repo.write(
         "AGENTS.md",
         "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\nNever edit .env files.\nAfter your last change, `pnpm test` must pass.\n",
@@ -26,24 +28,25 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
     repo.write("package.json", r#"{"name":"demo","scripts":{"test":"vitest run"}}"#);
     repo.commit("init");
 
-    // 1. `setup --yes --harness all` installs rules and syncs hooks for all 9 harnesses.
+    // 1. `setup --yes --harness all` installs rules and syncs hooks for all 10 harnesses.
     let setup_out = repo.ok(&["setup", "--yes", "--harness", "all"]);
     assert!(setup_out.contains("Setup complete:"), "{setup_out}");
-    // Post-sync notes for OpenCode and Windsurf are shown.
+    // Post-sync notes for OpenCode, Windsurf and dsh are shown.
+    assert!(setup_out.contains("--patch .dsh/ratchet.patch.yml"), "{setup_out}");
     assert!(setup_out.contains("OpenCode enforces pre/post tool calls"), "{setup_out}");
     assert!(setup_out.contains("Windsurf enforces pre/post tool calls"), "{setup_out}");
 
-    for rel in ALL_NINE_HOOK_FILES {
+    for rel in ALL_HOOK_FILES {
         assert!(repo.dir.join(rel).is_file(), "expected hook file {rel} to exist");
     }
 
-    // All 9 created hook files are locally excluded in `.git/info/exclude`.
+    // All created hook files are locally excluded in `.git/info/exclude`.
     let exclude = repo.read(".git/info/exclude");
-    for rel in ALL_NINE_HOOK_FILES {
+    for rel in ALL_HOOK_FILES {
         assert!(exclude.contains(rel), "missing {rel} in .git/info/exclude:\n{exclude}");
     }
 
-    // 2. `sync` (re-syncing from manifest) is idempotent across all 9 harnesses.
+    // 2. `sync` (re-syncing from manifest) is idempotent across all 10 harnesses.
     let sync_out = repo.ok(&["sync"]);
     assert!(sync_out.contains("Hooks block unchanged"), "{sync_out}");
     assert!(sync_out.contains("Gemini CLI hooks unchanged"), "{sync_out}");
@@ -51,8 +54,9 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
     assert!(sync_out.contains("GitHub Copilot CLI hooks unchanged"), "{sync_out}");
     assert!(sync_out.contains("OpenCode hooks unchanged"), "{sync_out}");
     assert!(sync_out.contains("Windsurf hooks unchanged"), "{sync_out}");
+    assert!(sync_out.contains("DeepSeek Harness hooks unchanged"), "{sync_out}");
 
-    // 3. `doctor --json` reports all 9 harnesses in sync and `ok: true`.
+    // 3. `doctor --json` reports all 10 harnesses in sync and `ok: true`.
     let doc_json_str = repo.ok(&["doctor", "--json"]);
     let doc_json: serde_json::Value = serde_json::from_str(&doc_json_str).unwrap();
     assert_eq!(doc_json["ok"], true, "{doc_json_str}");
@@ -67,6 +71,7 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
         "copilot hooks in sync",
         "opencode hooks in sync",
         "windsurf hooks in sync",
+        "dsh hooks in sync",
     ] {
         assert!(checks_text.contains(needle), "missing `{needle}` in doctor --json:\n{doc_json_str}");
     }
@@ -82,28 +87,29 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
     assert_eq!(repo.read(plugin), ours);
     assert!(!repo.ok(&["doctor"]).contains(outdated));
 
-    // 4. `off` removes all 9 hook files; `on` restores all 9 from manifest.
+    // 4. `off` removes all hook files; `on` restores them all from manifest.
     repo.ok(&["off"]);
-    for rel in ALL_NINE_HOOK_FILES {
+    for rel in ALL_HOOK_FILES {
         assert!(!repo.dir.join(rel).exists(), "expected {rel} removed by `off`");
     }
     repo.ok(&["on"]);
-    for rel in ALL_NINE_HOOK_FILES {
+    for rel in ALL_HOOK_FILES {
         assert!(repo.dir.join(rel).is_file(), "expected {rel} restored by `on`");
     }
 
-    // 5. `uninstall` removes all 9 hook files, all exclude lines, state, and checks.yaml.
+    // 5. `uninstall` removes all hook files, all exclude lines, state, and checks.yaml.
     let un_out = repo.ok(&["uninstall"]);
     assert!(un_out.contains("Gemini CLI hooks removed"), "{un_out}");
     assert!(un_out.contains("Amp hooks removed"), "{un_out}");
     assert!(un_out.contains("GitHub Copilot CLI hooks removed"), "{un_out}");
     assert!(un_out.contains("OpenCode hooks removed"), "{un_out}");
     assert!(un_out.contains("Windsurf hooks removed"), "{un_out}");
-    for rel in ALL_NINE_HOOK_FILES {
+    assert!(un_out.contains("DeepSeek Harness hooks removed"), "{un_out}");
+    for rel in ALL_HOOK_FILES {
         assert!(!repo.dir.join(rel).exists(), "expected {rel} deleted by `uninstall`");
     }
     let exclude_after = repo.read(".git/info/exclude");
-    for rel in ALL_NINE_HOOK_FILES {
+    for rel in ALL_HOOK_FILES {
         assert!(!exclude_after.contains(rel), "exclude line for {rel} leaked:\n{exclude_after}");
     }
     assert_eq!(repo.git(&["status", "--porcelain"]).trim(), "");
@@ -127,6 +133,7 @@ fn test_list_models_and_custom_models_yaml() {
         "amp",
         "copilot",
         "opencode",
+        "dsh",
         "Aliases:",
         "opus",
         "sonnet",
@@ -198,7 +205,7 @@ drivers:
 }
 
 #[test]
-fn unified_guidance_discovery_across_all_nine_harnesses() {
+fn unified_guidance_discovery_across_all_ten_harnesses() {
     let repo = TestRepo::new("universal", "all-guidance");
     repo.write("CLAUDE.local.md", "# Local\nNever one.\n");
     repo.write("AGENT.md", "# Agent\nNever two.\n");

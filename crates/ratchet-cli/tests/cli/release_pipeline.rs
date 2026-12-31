@@ -129,14 +129,14 @@ while [ $# -gt 0 ]; do
 done
 printf '%s\n' "$url" >> "$FAKE_ROOT/curl.log"
 case "$url" in
-  https://github.com/itsthecsguy/ratchet/releases/latest)
+  https://github.com/cytsaiap-xyz/dsh_ratchet/releases/latest)
     [ -f "$FAKE_ROOT/serve/latest" ] || exit 22
-    printf 'https://github.com/itsthecsguy/ratchet/releases/tag/%s' "$(cat "$FAKE_ROOT/serve/latest")"
+    printf 'https://github.com/cytsaiap-xyz/dsh_ratchet/releases/tag/%s' "$(cat "$FAKE_ROOT/serve/latest")"
     exit 0 ;;
   https://raw.githubusercontent.com/itsthecsguy/ratchet/*)
     src="$FAKE_ROOT/serve/raw/${url#https://raw.githubusercontent.com/itsthecsguy/ratchet/}" ;;
-  https://github.com/itsthecsguy/ratchet/releases/download/*)
-    src="$FAKE_ROOT/serve/${url#https://github.com/itsthecsguy/ratchet/}" ;;
+  https://github.com/cytsaiap-xyz/dsh_ratchet/releases/download/*)
+    src="$FAKE_ROOT/serve/${url#https://github.com/cytsaiap-xyz/dsh_ratchet/}" ;;
   *) echo "curl: (6) not served by the fixture: $url" >&2; exit 6 ;;
 esac
 [ -f "$src" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
@@ -319,7 +319,7 @@ fn ci_init_installs_the_pinned_release_with_verified_provenance_over_a_ratchet_o
     let (out, next) = run_install_step(&gh, &template, Some(&planted), &[]);
     assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
     assert!(
-        out.stdout.contains(&format!("Verified: SHA-256, and the build provenance attestation (release workflow of itsthecsguy/ratchet at {tag})")),
+        out.stdout.contains(&format!("Verified: SHA-256, and the build provenance attestation (release workflow of cytsaiap-xyz/dsh_ratchet at {tag})")),
         "{}",
         out.stdout
     );
@@ -678,15 +678,18 @@ fn a_prerelease_tag_leaves_the_homebrew_tap_and_crates_io_alone() {
     let homebrew = job(&yml, "homebrew");
     assert!(homebrew.contains("    needs: [preflight, publish]\n"), "{homebrew}");
     assert!(
-        homebrew.contains("    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false'\n"),
+        homebrew.contains("    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false' && github.repository == 'itsthecsguy/ratchet'\n"),
         "{homebrew}"
     );
     let crates = job(&yml, "crates");
     assert!(crates.contains("    needs: [preflight, publish]\n"), "{crates}");
     assert!(
-        crates.contains("    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))\n"),
+        crates.contains("    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != '')) && github.repository == 'itsthecsguy/ratchet'\n"),
         "{crates}"
     );
+    // The tap and the crates are the original repository's: a tag in this
+    // fork makes a GitHub release here and leaves both alone.
+    assert_eq!(yml.matches("&& github.repository == 'itsthecsguy/ratchet'\n").count(), 2);
     // Every action of the workflow is pinned to a commit.
     for line in yml.lines().filter(|l| l.contains("uses: ")) {
         let reference = line.split('@').nth(1).unwrap_or("");

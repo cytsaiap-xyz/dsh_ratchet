@@ -34,7 +34,7 @@ use crate::spec::{ModelSpec, ALIASES, BUILTIN_HARNESSES};
 pub const MODELS_FILE: &str = ".ratchet/models.yaml";
 
 /// Accepted `hook_target` values in `models.yaml` (in addition to `none`).
-pub const VALID_HOOK_TARGETS: [&str; 9] = [
+pub const VALID_HOOK_TARGETS: [&str; 10] = [
     "claude",
     "antigravity",
     "codex",
@@ -44,6 +44,7 @@ pub const VALID_HOOK_TARGETS: [&str; 9] = [
     "copilot",
     "opencode",
     "windsurf",
+    "dsh",
 ];
 
 /// Output stream format parsed by `driver::parse_stream`.
@@ -59,6 +60,7 @@ pub enum StreamFormat {
     Cursor,
     Copilot,
     OpenCode,
+    Dsh,
     #[serde(alias = "jsonl")]
     #[default]
     Generic,
@@ -112,6 +114,7 @@ pub fn normalize_hook_target(raw: &str) -> Result<Option<&'static str>> {
         "copilot" => Ok(Some("copilot")),
         "opencode" => Ok(Some("opencode")),
         "windsurf" => Ok(Some("windsurf")),
+        "dsh" => Ok(Some("dsh")),
         _ => bail!(
             "unknown hook_target `{raw}`; expected `none` or one of {}",
             VALID_HOOK_TARGETS.join(", ")
@@ -341,6 +344,7 @@ fn builtin_harness_cli(harness: &str) -> (&'static str, Option<PathBuf>) {
         "gemini" => ("gemini", driver::find_on_path("gemini")),
         "copilot" => ("copilot", driver::find_on_path("copilot")),
         "opencode" => ("opencode", driver::find_on_path("opencode")),
+        "dsh" => ("dsh", driver::find_on_path("dsh")),
         _ => ("", None),
     }
 }
@@ -355,6 +359,7 @@ fn builtin_harness_hook_target(harness: &str) -> Option<&'static str> {
         "gemini" => Some("gemini"),
         "copilot" => Some("copilot"),
         "opencode" => Some("opencode"),
+        "dsh" => Some("dsh"),
         _ => None,
     }
 }
@@ -649,6 +654,7 @@ drivers:
             "gemini",
             "copilot",
             "opencode",
+            "dsh",
             "opus",
             "sonnet",
             "haiku",

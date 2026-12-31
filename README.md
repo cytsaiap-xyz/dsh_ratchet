@@ -7,20 +7,23 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml"><img src="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/github/v/release/itsthecsguy/ratchet?label=version&color=2f81f7" alt="Version" /></a>
+  <a href="https://github.com/cytsaiap-xyz/dsh_ratchet/actions/workflows/ci.yml"><img src="https://github.com/cytsaiap-xyz/dsh_ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/binary-~8%20MB%20Rust-10b981.svg" alt="~8 MB Rust binary" />
 </p>
 
-# Ratchet
+# Ratchet for dsh
+
+> This is a fork of [itsthecsguy/ratchet](https://github.com/itsthecsguy/ratchet) (from v0.8.3) that adds **[dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) (DeepSeek Harness)** as a tenth harness. Everything else works as in the original. Bugs of the dsh support belong here, not there.
+>
+> [Use it with dsh](#use-it-with-dsh) · [Install](#install--update)
 
 **Typecheck your skills.** Turn `CLAUDE.md`, `AGENTS.md`, and `SKILL.md` guardrails into deterministic rules that lint in milliseconds and enforce at tool-call time (~1.8 ms) — across every coding agent you use.
 
 - **Typecheck skills (`ratchet lint`)** — catches bad frontmatter (`E006`), a skill name its directory does not carry (`W109`), dead globs (`W108`), unchecked claims (`W102`), stale paths/scripts/symbols/env vars (`W103`), broken links (`W105`), cross-file or lockfile contradictions (`E005`, `W106`), an instruction one of your own rules denies (`W110`), a rule that never runs (`W111`), a skill permission for a command a rule denies (`W112`), and two versions of one skill (`W113`) in ~22 ms on a 35k-file repo.
 - **Adopt it on a repo that already has warnings** — `ratchet baseline` records today's warnings so `ratchet lint --strict` fails only on a new one, `.ratchet/ignore` leaves example and vendored directories out, and `--format github` or `--format sarif` puts the findings on the lines of a pull request.
 - **Enforce deterministically (`~1.8 ms`)** — blocks forbidden shell commands, shell/tool file writes (including pre-write `pattern:` content scans), reads of protected files through the read tool and the usual shell readers (`when: read`), MCP/tool calls (`when: tool`), diff/command checks (`check: { command: ... }`), and skipped test runs *before* they happen; a commit can wait for the tests (`before: git commit`), and a rule can hold on `main` only (`on_branch: main`), with opt-in `on_opaque` and `fail_closed` hardening.
-- **Zero lock-in, zero API keys** — single ~8 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
+- **Zero lock-in, zero API keys** — single ~8 MB Rust binary, offline by default, works with ordinary markdown files and 10 coding-agent harnesses + Git pre-commit + CI.
 
 ````markdown
 ## pnpm-only
@@ -71,24 +74,21 @@ Rules support four enforcement levels (`shadow` < `warn` < `ask` < `enforce`):
 ### Install & Update
 
 ```sh
-# Homebrew (macOS & Linux, prebuilt release binary):
-brew install itsthecsguy/tap/ratchet
-
-# cargo-binstall (prebuilt release binary, no compile):
-cargo binstall ratchet-cli
-
-# crates.io (build from source, Rust 1.85+):
-cargo install ratchet-cli
-
-# Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
-curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
-
-# Windows PowerShell installer (x86_64, SHA-256 verified):
-irm https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.ps1 | iex
-
-# Update anytime to the latest release (SHA-256 verified, build provenance verified where `gh` is signed in, atomic swap):
-ratchet update
+# From source (Rust 1.85+):
+cargo install --locked --git https://github.com/cytsaiap-xyz/dsh_ratchet ratchet-cli
 ```
+
+This fork has no prebuilt release yet, so build it from source; run the same command with `--force` to update. `brew install itsthecsguy/tap/ratchet`, `cargo install ratchet-cli` and `cargo binstall ratchet-cli` install the **original**, which has no dsh support. `ratchet update` and `scripts/install.sh` / `install.ps1` look for releases of this fork only, and find none until it makes one (push a `v*` tag).
+
+### Use it with dsh
+
+```sh
+cd your-project
+ratchet setup --harness dsh                        # or `ratchet sync --harness dsh` where the rules are there already
+dsh headless --patch .dsh/ratchet.patch.yml "..."  # the same --patch for every other dsh profile
+```
+
+dsh (0.4) loads no plugin from a project by itself, hence `--patch`. To leave it out, copy the rows of `.dsh/ratchet.patch.yml` into `~/.dsh/cordis.patch.yml` (`$DSH_HOME` if you set it). The plugin only judges sessions that work in its own project, so rows of several projects can stand there together. `ratchet doctor --harness dsh` checks the files. More in [the guide](docs/GUIDE.md#harness-specific-notes).
 
 ### 1. Typecheck your existing skills
 
@@ -156,6 +156,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 
 | Harness (`--harness`) | Hook / Plugin File | PreToolUse | PostToolUse | Stop / Finish | `test --models` |
 |---|---|---|---|---|---|
+| **dsh / DeepSeek Harness** (`dsh`, `deepseek`) | `.dsh/plugins/ratchet.mjs` | Deny | Yes | Holds the turn | `dsh` |
 | **Claude Code** (`claude`) | `.claude/settings.local.json` | Deny / Warn | Yes | Block | `claude[:model][@effort]` |
 | **Antigravity** (`antigravity`, `agy`) | `.agents/hooks.json` | Deny | Yes | Continue | `agy[:model]` |
 | **Codex CLI** (`codex`) | `.codex/hooks.json` | Bash + `apply_patch` | Yes | Block | `codex[:model][@effort]` |
@@ -222,7 +223,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace   # unit & integration tests
 cargo build --release                            # target/release/ratchet (~8 MB)
-bash scripts/e2e.sh target/release/ratchet       # 597 end-to-end checks across all 9 harnesses
+bash scripts/e2e.sh target/release/ratchet       # 616 end-to-end checks across all 10 harnesses
 ```
 
 ## License

@@ -1,5 +1,5 @@
 //! Integration tests for one-shot approvals (`ratchet approve`) and interactive
-//! confirmation rules (`level: ask`) across all 9 supported agent harnesses.
+//! confirmation rules (`level: ask`) across all 10 supported agent harnesses.
 
 use serde_json::{json, Value};
 
@@ -401,7 +401,23 @@ fn level_ask_native_on_claude_and_cursor_and_fallback_on_binary_harnesses() {
     assert_eq!(windsurf.code, 2, "stdout={} stderr={}", windsurf.stdout, windsurf.stderr);
     assert!(windsurf.stderr.contains("ratchet approve"), "{}", windsurf.stderr);
 
-    // 10. Running `ratchet approve` (no args) picks up the `ask` event and allows Codex once!
+    // 10. dsh (binary-only) -> `{"decision": "deny", ...}`.
+    let dsh = repo.hook(
+        "tools/pre-execute",
+        &["--harness", "dsh"],
+        &json!({
+            "sessionId": "dsh-ask",
+            "cwd": repo.dir,
+            "tool": "bash",
+            "arguments": { "command": "git push --force origin feat" },
+        }),
+    );
+    assert_eq!(dsh.code, 0);
+    let dshv: Value = serde_json::from_str(&dsh.stdout).unwrap();
+    assert_eq!(dshv["decision"], "deny", "{dshv}");
+    assert!(dshv["reason"].as_str().unwrap().contains("ratchet approve"), "{dshv}");
+
+    // 11. Running `ratchet approve` (no args) picks up the `ask` event and allows Codex once!
     let approved = repo.ok(&["approve"]);
     assert!(approved.contains("no-force-push"), "{approved}");
     assert!(approved.contains("git push --force origin feat"), "{approved}");

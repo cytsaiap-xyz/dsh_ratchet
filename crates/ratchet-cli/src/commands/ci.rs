@@ -40,6 +40,10 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// checkout does: a public repository never asks for one.
 /// The checkout action is pinned to a commit for the same reason the
 /// installer is pinned to a tag.
+///
+/// The install step takes the original repository's release of this version:
+/// it has all that `lint`, `test` and `check --ci` need (dsh support is a
+/// matter of local hooks), and this fork may have no release.
 const CI_WORKFLOW_JOB: &str = concat!(
     "\
 name: Ratchet

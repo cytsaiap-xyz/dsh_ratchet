@@ -8,6 +8,9 @@
 //! says the download is whole and not who built it. The attestation does:
 //! it is signed for the release workflow of this repository at the tag, and
 //! someone who replaces a release's files cannot make one.
+//!
+//! This repository is the dsh fork. A release of the original would replace
+//! this binary with one that has no dsh hooks.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -20,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::style::{errln, outln};
 
-const DEFAULT_REPO_URL: &str = "https://github.com/itsthecsguy/ratchet";
+const DEFAULT_REPO_URL: &str = "https://github.com/cytsaiap-xyz/dsh_ratchet";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) struct UpdateOptions<'a> {
@@ -32,9 +35,9 @@ pub(crate) struct UpdateOptions<'a> {
 }
 
 /// The repository whose release workflow signs the archives, as `gh` names it.
-const ATTESTED_REPO: &str = "itsthecsguy/ratchet";
+const ATTESTED_REPO: &str = "cytsaiap-xyz/dsh_ratchet";
 /// The workflow that builds a release; an attestation from any other is refused.
-const ATTESTED_WORKFLOW: &str = "itsthecsguy/ratchet/.github/workflows/release.yml";
+const ATTESTED_WORKFLOW: &str = "cytsaiap-xyz/dsh_ratchet/.github/workflows/release.yml";
 /// The first release with attested archives.
 const FIRST_ATTESTED: (u64, u64, u64) = (0, 2, 1);
 /// `gh` exits with this when it has no token for the host.

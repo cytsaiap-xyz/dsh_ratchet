@@ -1,6 +1,6 @@
 # Install a prebuilt Ratchet release binary for Windows x86_64 from GitHub Releases.
 # Usage:
-#   irm https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/cytsaiap-xyz/dsh_ratchet/main/scripts/install.ps1 | iex
 #   $env:RATCHET_VERSION = "v0.1.4"; .\scripts\install.ps1
 #   $env:RATCHET_INSTALL_DIR = "$env:LOCALAPPDATA\ratchet\bin"; .\scripts\install.ps1
 #
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 # Ensure TLS 1.2 on Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = "itsthecsguy/ratchet"
+$Repo = "cytsaiap-xyz/dsh_ratchet"
 $Target = "x86_64-pc-windows-msvc"
 
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }

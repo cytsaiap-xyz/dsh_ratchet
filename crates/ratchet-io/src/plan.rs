@@ -2324,6 +2324,7 @@ bad: yarn add ms
                 ".cursor/rules",
                 ".cursor/skills",
                 ".cursorrules",
+                ".dsh/skills",
                 ".gemini/GEMINI.md",
                 ".gemini/skills",
                 ".github/copilot-instructions.md",

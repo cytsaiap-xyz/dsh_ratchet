@@ -14,12 +14,12 @@ pub use self::registry::{
 };
 
 /// Built-in harnesses supported directly (bare or as `<harness>:<model>`).
-pub const BUILTIN_HARNESSES: [&str; 8] = [
-    "claude", "agy", "codex", "gemini", "amp", "cursor", "opencode", "copilot",
+pub const BUILTIN_HARNESSES: [&str; 9] = [
+    "claude", "agy", "codex", "gemini", "amp", "cursor", "opencode", "copilot", "dsh",
 ];
 
 /// Built-in short aliases: alias -> target spec.
-pub const ALIASES: [(&str, &str); 14] = [
+pub const ALIASES: [(&str, &str); 15] = [
     ("opus", "claude:claude-opus-5-5@medium"),
     ("sonnet", "claude:claude-sonnet-4-6"),
     ("haiku", "claude:claude-haiku-5-5"),
@@ -34,6 +34,7 @@ pub const ALIASES: [(&str, &str); 14] = [
     ("cursor", "cursor"),
     ("opencode", "opencode"),
     ("copilot", "copilot"),
+    ("dsh", "dsh"),
 ];
 
 /// Which agent a spec starts.
@@ -55,6 +56,9 @@ pub enum Agent {
     Copilot { model: Option<String> },
     /// `opencode` or `opencode:<provider/model>`: OpenCode CLI, headless.
     OpenCode { model: Option<String> },
+    /// `dsh`: DeepSeek Harness, its `headless` profile, with the model that
+    /// profile is set to (dsh has no option for it).
+    Dsh,
     /// `cmd:<executable>`: a local program standing in for an agent.
     /// A relative path is resolved against the directory `ratchet test`
     /// was started in.
@@ -70,7 +74,7 @@ pub enum Agent {
 
 impl Agent {
     /// Harness or custom driver identifier (`claude`, `agy`, `codex`, `cursor`,
-    /// `amp`, `gemini`, `copilot`, `opencode`, `cmd`, or custom driver name).
+    /// `amp`, `gemini`, `copilot`, `opencode`, `dsh`, `cmd`, or custom driver name).
     pub fn harness(&self) -> &str {
         match self {
             Agent::Claude { .. } => "claude",
@@ -81,6 +85,7 @@ impl Agent {
             Agent::Gemini { .. } => "gemini",
             Agent::Copilot { .. } => "copilot",
             Agent::OpenCode { .. } => "opencode",
+            Agent::Dsh => "dsh",
             Agent::Cmd { .. } => "cmd",
             Agent::Custom { name, .. } => name.as_str(),
         }
@@ -98,6 +103,7 @@ impl Agent {
             Agent::Gemini { .. } => Some("gemini"),
             Agent::Copilot { .. } => Some("copilot"),
             Agent::OpenCode { .. } => Some("opencode"),
+            Agent::Dsh => Some("dsh"),
             Agent::Cmd { .. } => None,
             Agent::Custom { config, .. } => config.preferred_harness(),
         }
@@ -115,7 +121,7 @@ impl Agent {
             | Agent::Copilot { model }
             | Agent::OpenCode { model }
             | Agent::Custom { model, .. } => model.as_deref(),
-            Agent::Cmd { .. } => None,
+            Agent::Dsh | Agent::Cmd { .. } => None,
         }
     }
 
@@ -131,6 +137,7 @@ impl Agent {
             | Agent::Gemini { .. }
             | Agent::Copilot { .. }
             | Agent::OpenCode { .. }
+            | Agent::Dsh
             | Agent::Cmd { .. } => None,
         }
     }
@@ -192,6 +199,7 @@ fn parse_bare_harness(raw: &str, harness: &str, registry: &ModelRegistry) -> Res
         "gemini" => Ok(Agent::Gemini { model: None }),
         "copilot" => Ok(Agent::Copilot { model: None }),
         "opencode" => Ok(Agent::OpenCode { model: None }),
+        "dsh" => Ok(Agent::Dsh),
         _ => bail!("unknown model `{raw}` ({})", accepted(registry)),
     }
 }
@@ -237,6 +245,7 @@ fn parse_full(raw: &str, text: &str, registry: &ModelRegistry) -> Result<Agent> 
         "gemini" => Ok(Agent::Gemini { model: Some(rest.to_owned()) }),
         "copilot" => Ok(Agent::Copilot { model: Some(rest.to_owned()) }),
         "opencode" => Ok(Agent::OpenCode { model: Some(rest.to_owned()) }),
+        "dsh" => bail!("model spec `{raw}`: dsh takes its model from its settings; use `dsh` alone"),
         _ => bail!("unknown model `{raw}` ({})", accepted(registry)),
     }
 }
@@ -423,6 +432,7 @@ mod tests {
             ("cursor", "cursor", Some("cursor")),
             ("opencode", "opencode", Some("opencode")),
             ("copilot", "copilot", Some("copilot")),
+            ("dsh", "dsh", Some("dsh")),
         ] {
             let s = ModelSpec::parse(raw).unwrap();
             assert_eq!(s.label, raw);
@@ -430,6 +440,8 @@ mod tests {
             assert_eq!(s.agent.model(), None);
             assert_eq!(s.agent.preferred_harness(), hook);
         }
+
+        assert!(ModelSpec::parse("dsh:deepseek-chat").unwrap_err().to_string().contains("takes its model from its settings"));
 
         // Built-in aliases for new harnesses.
         let gpt5 = ModelSpec::parse("gpt5").unwrap();

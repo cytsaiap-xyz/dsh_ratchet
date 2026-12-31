@@ -32,7 +32,7 @@ pub(super) fn tree_names(file: &SkillFile, text: &str) -> BTreeSet<String> {
 }
 
 /// Hidden directories that may hold guidance files when walking a directory.
-const WALK_HIDDEN_OK: [&str; 11] = [
+const WALK_HIDDEN_OK: [&str; 12] = [
     ".claude",
     ".agents",
     ".agent",
@@ -42,6 +42,7 @@ const WALK_HIDDEN_OK: [&str; 11] = [
     ".amp",
     ".codex",
     ".opencode",
+    ".dsh",
     ".windsurf",
     ".clinerules",
 ];

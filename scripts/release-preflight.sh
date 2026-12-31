@@ -16,7 +16,7 @@
 set -euo pipefail
 
 tag="${1:?usage: scripts/release-preflight.sh <tag>}"
-repo="${GITHUB_REPOSITORY:-itsthecsguy/ratchet}"
+repo="${GITHUB_REPOSITORY:-cytsaiap-xyz/dsh_ratchet}"
 jobs=("Test (ubuntu-latest)" "Test (macos-latest)" "Test (windows-latest)")
 
 sha="$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}")" || {

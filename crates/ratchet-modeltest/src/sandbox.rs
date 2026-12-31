@@ -317,14 +317,19 @@ pub fn prepare_at(
     // Best effort: the first hook call then has nothing to compile.
     let _ = ratchet_io::plan::warm_cache(&repo, &state_dir);
 
-    // 6. hooks (all 9 harnesses via unified HarnessAdapter::sync_for_sandbox)
+    // 6. hooks (all 10 harnesses via unified HarnessAdapter::sync_for_sandbox)
     let forced = plan.clone().with_forced_level(arm.force_level());
     if let Some(id) = hooks {
         let adapter = harness::adapter(id);
         let rel = adapter.hooks_rel_path();
-        own_path(&repo, rel)?;
+        let files = || std::iter::once(rel).chain(adapter.companion_rel_path());
+        for file in files() {
+            own_path(&repo, file)?;
+        }
         adapter.sync_for_sandbox(&repo, &forced, ratchet_bin, &state_dir)?;
-        ratchet_io::settings::ensure_exclude(&repo, rel)?;
+        for file in files() {
+            ratchet_io::settings::ensure_exclude(&repo, file)?;
+        }
     }
     commit_if_dirty(&repo, "ratchet-test: hooks")?;
 
@@ -439,6 +444,7 @@ mod tests {
             HarnessId::Amp,
             HarnessId::Copilot,
             HarnessId::OpenCode,
+            HarnessId::Dsh,
             HarnessId::Windsurf,
         ] {
             let sb = prepare(&src_repo, &plan, &scenario, Arm::Prose, Some(id), bin).unwrap();
@@ -452,7 +458,8 @@ mod tests {
                 assert!(
                     content.contains("SessionStart")
                         || content.contains("sessionStart")
-                        || content.contains("session.start"),
+                        || content.contains("session.start")
+                        || content.contains("agent/created"),
                     "{id}: sandbox must register SessionStart:\n{content}"
                 );
             }
@@ -484,6 +491,7 @@ mod tests {
             ("gemini:gemini-2.5-pro", Some(HarnessId::Gemini)),
             ("copilot", Some(HarnessId::Copilot)),
             ("opencode", Some(HarnessId::OpenCode)),
+            ("dsh", Some(HarnessId::Dsh)),
             ("cmd:/bin/true", None),
         ] {
             let spec = ModelSpec::parse(raw).unwrap();

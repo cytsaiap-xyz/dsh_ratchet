@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Install a prebuilt Ratchet release binary from GitHub Releases.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/cytsaiap-xyz/dsh_ratchet/main/scripts/install.sh | sh
 #   RATCHET_VERSION=v0.1.4 sh scripts/install.sh
 #   RATCHET_INSTALL_DIR="$HOME/.local/bin" sh scripts/install.sh
 #
@@ -16,7 +16,7 @@
 
 set -eu
 
-REPO="itsthecsguy/ratchet"
+REPO="cytsaiap-xyz/dsh_ratchet"
 INSTALL_DIR="${RATCHET_INSTALL_DIR:-$HOME/.local/bin}"
 
 need() {

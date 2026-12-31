@@ -147,8 +147,9 @@ pub(crate) fn uninstall(keep_rules: bool) -> Result<i32> {
     }
     let mut lines = 0;
     for &adapter in harness::all() {
-        if manifest.has_exclude(adapter.id()) && remove_exclude_line(&root, adapter.hooks_rel_path()) {
-            lines += 1;
+        if manifest.has_exclude(adapter.id()) {
+            let files = std::iter::once(adapter.hooks_rel_path()).chain(adapter.companion_rel_path());
+            lines += files.filter(|rel| remove_exclude_line(&root, rel)).count();
         }
     }
     if lines > 0 {

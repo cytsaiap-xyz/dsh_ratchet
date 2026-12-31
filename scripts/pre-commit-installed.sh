@@ -30,7 +30,7 @@ needed="$(sed -n "/^version = /{s/^version = \"$number\".*/\1/p;q;}" "$manifest"
   "Remove the clone with \`pre-commit clean\` or \`prek clean\` and run the hook again."
 
 source="use the hook without \`-installed\`, which builds its own"
-install="Install Ratchet $needed or newer (https://github.com/itsthecsguy/ratchet#install--update), or $source."
+install="Install Ratchet $needed or newer (https://github.com/cytsaiap-xyz/dsh_ratchet#install--update), or $source."
 found="$(command -v ratchet)" || fail "there is no \`ratchet\` on PATH." "$install"
 version="$(ratchet --version 2>/dev/null | sed -n "1s/^ratchet $number\$/\1/p")"
 [ -n "$version" ] || fail "\`$found --version\` does not name a version of Ratchet." "$install"

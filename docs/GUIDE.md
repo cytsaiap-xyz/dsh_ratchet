@@ -23,7 +23,7 @@ Common keys: `level` (`enforce`, `ask`, `warn`, `shadow`), `say`, `fix`, `ok`, `
 
 Path globs are matched against paths from the repository root, which have no `/` at either end. Since 0.4.0 a `deny:` glob of a `write` or `read` rule, and an `in:` or `after:` glob, is read that way however it is written: one leading `/` is the root (`/migrations/**` is `migrations/**`) and a trailing `/` names a directory with everything below it (`migrations/` is `migrations/**`). Before, such a glob matched nothing, and lint said nothing. An `except:` glob is read as written, since reading it otherwise would let through what the rule denies today; `ratchet lint` reports one with a `/` at either end (W108), as it matches nothing.
 
-### Scanned guidance paths (unified across all 9 harnesses)
+### Scanned guidance paths (unified across all 10 harnesses)
 
 `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md` (repo root and subdirectories), `.agents/AGENTS.md`, `.agent/AGENTS.md` (repo root), `.claude/rules/**/*.md`, `.agents/rules/**/*.md`, `.agent/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`, `.cursorrules`, `.windsurf/rules/**/*.md`, `.windsurfrules`, `.clinerules`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, and every `SKILL.md` under `skills/**` and `.<harness>/skills/**` (including `.agents/skills` and `.agent/skills`).
 
@@ -131,8 +131,9 @@ vendor/skills/
 | `amp[:<model-id\|smart\|rush>]` | Amp CLI, headless |
 | `copilot[:<model-id>]` | GitHub Copilot CLI, headless |
 | `opencode[:<provider/model>]` | OpenCode CLI, headless |
+| `dsh` | dsh (DeepSeek Harness) CLI, headless; the model is the one dsh is set to |
 | `cmd:<executable>` | Local program in place of an agent (for offline tests) |
-| Built-in harnesses & aliases | Harnesses: `claude`, `agy`, `codex`, `cursor`, `gemini`, `amp`, `copilot`, `opencode`; aliases: `opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `gpt5`, `amp-rush` (run `ratchet test --list-models` for the full catalog) |
+| Built-in harnesses & aliases | Harnesses: `claude`, `agy`, `codex`, `cursor`, `gemini`, `amp`, `copilot`, `opencode`, `dsh`; aliases: `opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `gpt5`, `amp-rush` (run `ratchet test --list-models` for the full catalog) |
 
 ### Custom models & drivers (`.ratchet/models.yaml`)
 
@@ -147,7 +148,7 @@ drivers:
     program: my-agent
     args: ["--model", "{model}", "--prompt", "{task}"]
     args_no_model: ["--prompt", "{task}"]
-    hook_target: none # or claude|antigravity|codex|cursor|gemini|amp|copilot|opencode|windsurf
+    hook_target: none # or claude|antigravity|codex|cursor|gemini|amp|copilot|opencode|windsurf|dsh
     stream_format: jsonl
     env:
       OLLAMA_HOST: "http://localhost:11434"
@@ -262,6 +263,11 @@ before: git commit, gh pr create
 - **Codex CLI**: Approve repo hooks via `/hooks` on first run. Codex runs `PostToolUse` after a failing command too, and for a shell call the payload is the output text with no exit status (Codex 0.174; a long output has its middle left out, the end is whole). A test run reported that way is decided by its output, as a piped run is: a complete passing summary counts, a failure marker is a failed run, and anything else proves nothing (the finish block says so). A reported exit status (`exit_code` at the top level, in `tool_response`, or in `tool_response.metadata`) decides on its own. A shell call is judged from the directory it runs in: Codex 0.177 sends that directory as the event's `cwd`. If the tool input also specifies `workdir` or `working_directory`, Ratchet treats it as a literal path and checks the command from both directories. A denial from either check blocks the call.
 
   A `require:` rule with `capture_exit: yes` (Unix only) gets the exit status itself. Ratchet answers `PreToolUse` for a `Bash` call that the rule recognises as its test run with `permissionDecision: "allow"` and an `updatedInput` that wraps the command: it runs in a subshell through `eval`, and its exit status is printed on a last line bound to the session, the tool call and the command. The rewrite is recorded in the session, and `PostToolUse` takes the status from that last line only for a call it recorded while the plan has the key; it removes the wrapper, so rules and records see the command the agent wrote. Any other call is decided as without the key. The line is no secret: the command can read the wrapper's script and print the line itself. So a status of 0 does not outweigh a failure summary in the output, and a line that sets a trap (`trap 'exit 0' EXIT`) is decided by its output, as without the key. The agent sees the wrapped command, and Codex's own approval (exec policy, approval policy, permission profile) still applies to it: the `allow` approves nothing, and a command that was approved by its prefix may be asked about again. A call that a rule denies or warns about is never rewritten, nor is an argv array, a call without a tool call id, or a call from an async handler. The wrapper is POSIX shell syntax (a subshell, `eval`, `$?`, `printf`). Without the key, and on Windows, nothing changes.
+- **dsh (DeepSeek Harness)**: `ratchet sync --harness dsh` writes the plugin `.dsh/plugins/ratchet.mjs` and the patch `.dsh/ratchet.patch.yml` that names it by its absolute path. Both are for this machine and are kept out of git; `--shared` is not available. dsh 0.4 loads no plugin from a project, so start it with `--patch .dsh/ratchet.patch.yml`, or copy the rows into `$DSH_HOME/cordis.patch.yml` (default `~/.dsh`). A `dsh` on `PATH` is enough for `ratchet setup` to choose it.
+  - A denied call never runs, and the model gets the reason and the fix. A rule at `ask` denies and points to `ratchet approve`. A finish rule holds the turn with a message to the agent, as often as `max_blocks` says.
+  - Only sessions that work in the plugin's project are judged. A call on a remote host is left alone. A subagent's edits and test runs count for the session that started it, and the finish is checked there.
+  - `terminal_send` types into a terminal that is open already: what it sends is read as a command, but its result is not, so a test run there is no proof for a finish rule. Run tests with `bash`.
+  - A plugin that cannot start `ratchet` lets the call through, as every hook does. Tested with dsh 0.4.0-rc.2, whose plugin interface may still change.
 - **After an upgrade**: local hooks written by an older version of Ratchet are brought up to date by the first hook of each harness (it says so once, unless that hook is an `--async` one, which cannot speak), and by `ratchet status` and `ratchet doctor --fix`. Committed `--shared` hooks are a team's file and are not rewritten that way: `ratchet doctor` and `ratchet status` say when another version wrote them, and `ratchet sync --shared` rewrites them for you to commit.
 - **OpenCode & Windsurf**: Enforce pre/post tool calls natively; finish/commit rules are checked via `ratchet check` and CI because neither exposes a synchronous stop-blocking hook yet. Windsurf has no event for the start of a session either: its first prompt stands in for it (since 0.8.3), so that what changed before is not taken for the agent's. The text of the prompt is neither used nor kept.
 - **OpenCode versions**: the plugin serves OpenCode 2 and OpenCode 1 from 1.3.4 on. OpenCode 2 does not load the plugin that Ratchet 0.8.1 and earlier wrote, and an OpenCode 1 before 1.3.4 may fail to start with the new one, so after the upgrade run `ratchet sync` in each repository and start a new session. `ratchet doctor` says when the file is an old one.
@@ -274,7 +280,7 @@ before: git commit, gh pr create
 - **`pre-commit` / `prek` (`.pre-commit-hooks.yaml`)**: projects using [`pre-commit`](https://pre-commit.com) or [`prek`](https://github.com/j178/prek) can reference Ratchet directly by release tag with `ratchet-check` (defaults to `--staged`, configurable via `args`) and `ratchet-lint` (configurable via `args`, e.g. `--strict`):
   ```yaml
   repos:
-    - repo: https://github.com/itsthecsguy/ratchet
+    - repo: https://github.com/itsthecsguy/ratchet # commit hooks need no dsh support; this fork has no release tag
       rev: v0.8.3
       hooks:
         - id: ratchet-check

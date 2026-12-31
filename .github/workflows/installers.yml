@@ -25,7 +25,9 @@ jobs:
   # The runner has `gh` and a token, so the attestation step has to verify.
   installers:
     name: Installers (${{ matrix.os }})
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # In this fork only after a release or by hand: until it has made one,
+    # there is nothing to install.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     permissions:

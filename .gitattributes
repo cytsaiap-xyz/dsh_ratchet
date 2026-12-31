@@ -1,2 +1,4 @@
 # Run by `sh` from the clone pre-commit and prek make, on Windows as well.
 scripts/pre-commit-installed.sh text eol=lf
+# Compiled into the binary, which writes the same plugin on every system.
+crates/ratchet-io/src/dsh_plugin.mjs text eol=lf

@@ -39,4 +39,4 @@ bad: cargo publish -p ratchet-cli
 - Rebuild a binary to try something with `cargo build --profile quick` (`target/quick/ratchet`). Timings and the last end-to-end run use `--release`.
 - The package in `crates/ratchet-core` is `ratchet-rules-core`; every other package has the name of its folder.
 - Every crate has `#![forbid(unsafe_code)]`.
-- A new rule kind, lint code, harness adapter or bug fix comes with a test. `bash scripts/e2e.sh target/release/ratchet` covers all nine harnesses.
+- A new rule kind, lint code, harness adapter or bug fix comes with a test. `bash scripts/e2e.sh target/release/ratchet` covers all ten harnesses.

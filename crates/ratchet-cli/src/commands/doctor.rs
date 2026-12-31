@@ -11,7 +11,7 @@ use ratchet_io::harness::{self, HarnessId};
 use ratchet_io::{paths, plan as plan_io, settings, state};
 
 use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
-use crate::commands::harness::{detect_harnesses, same_binary_path, sync_now, Manifest};
+use crate::commands::harness::{detect_harnesses, exclude_local_files, same_binary_path, sync_now, Manifest};
 use crate::commands::shared::{find_root, format_utc_ts, plural};
 use crate::style::{self, outln};
 
@@ -129,7 +129,7 @@ fn apply_doctor_fixes(
         }
         let hooks_file = harness::hooks_path(id, root);
         if hooks_file.is_file() && (id == HarnessId::Claude || adapter.created_by_ratchet(root)) {
-            if let Ok(true) = settings::ensure_exclude(root, adapter.hooks_rel_path()) {
+            if let Ok(true) = exclude_local_files(root, adapter) {
                 if manifest.exclude_harnesses.insert(id) {
                     manifest_changed = true;
                 }

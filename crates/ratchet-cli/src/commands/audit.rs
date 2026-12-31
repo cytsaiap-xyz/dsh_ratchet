@@ -18,7 +18,7 @@ use crate::detect;
 use crate::style::{self, outln};
 
 /// Single-pass guidance discovery and reading for `audit()` using
-/// `skills::discover` (which covers all 9 harnesses via `classify_guidance`).
+/// `skills::discover` (which covers all 10 harnesses via `classify_guidance`).
 pub(crate) fn discover_audit_guidance(root: &Path) -> Vec<(String, String)> {
     read_audit_guidance(root).0
 }

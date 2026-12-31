@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use ratchet_core::types::Plan;
-use ratchet_io::harness::{self, HarnessId};
+use ratchet_io::harness::{self, HarnessAdapter, HarnessId};
 use ratchet_io::{paths, plan as plan_io, settings, state};
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,7 @@ fn is_false(b: &bool) -> bool {
 
 /// Persistent per-repo install facts in `<state_dir>/manifest.json` so
 /// `on`, `promote`, `doctor`, and `uninstall` track exactly what Ratchet
-/// installed across all 9 harnesses, while staying backwards-compatible with
+/// installed across all 10 harnesses, while staying backwards-compatible with
 /// pre-universal `manifest.json` files that stored boolean per-harness keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Manifest {
@@ -214,12 +214,15 @@ pub(crate) fn binary_on_path_in(name: &str, path_env: Option<&OsStr>) -> bool {
     false
 }
 
-/// 3-tier smart harness auto-detection across all 9 adapters (pure filesystem
+/// 3-tier smart harness auto-detection across all 10 adapters (pure filesystem
 /// + `PATH` scan, zero subprocesses):
 /// 1. Existing hooks / `manifest.json` (preserves prior user selection).
 /// 2. Repo markers via `HarnessAdapter::detect_in_repo`.
 /// 3. `PATH` binary fallback via `HarnessAdapter::path_binaries`, defaulting
 ///    cleanly to Claude when none is present.
+///
+/// A project need not say that dsh works on it (dsh reads `AGENTS.md` and
+/// `CLAUDE.md`), so a `dsh` on `PATH` is added to what the markers name.
 pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) -> DetectedHarnesses {
     let state_dir = paths::state_dir(root);
     let manifest = Manifest::load(&state_dir);
@@ -248,6 +251,9 @@ pub(crate) fn detect_harnesses_with_path(root: &Path, path_env: Option<&OsStr>) 
         }
     }
     if !markers.is_empty() {
+        if binary_on_path_in("dsh", path_env) {
+            markers.entry(HarnessId::Dsh).or_insert_with(|| vec!["dsh on PATH".to_string()]);
+        }
         return DetectedHarnesses { reasons: markers };
     }
 
@@ -312,6 +318,16 @@ pub(crate) fn same_binary_path(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Has git ignore the files `sync_in` writes for `adapter`. Whether a line
+/// was added to `.git/info/exclude`.
+pub(crate) fn exclude_local_files(root: &Path, adapter: &dyn HarnessAdapter) -> Result<bool> {
+    let mut added = settings::ensure_exclude(root, adapter.hooks_rel_path())?;
+    if let Some(companion) = adapter.companion_rel_path() {
+        added |= settings::ensure_exclude(root, companion)?;
+    }
+    Ok(added)
+}
+
 /// Writes local hooks for the current plan across all selected harnesses.
 /// Returns false (and says why, unless `quiet`) when Ratchet is switched off.
 pub(crate) fn sync_now(
@@ -346,7 +362,7 @@ pub(crate) fn sync_now(
         // only exclude files Ratchet created (user-owned files stay theirs).
         let should_exclude = id == HarnessId::Claude || adapter.created_by_ratchet(root);
         if should_exclude
-            && settings::ensure_exclude(root, adapter.hooks_rel_path())?
+            && exclude_local_files(root, adapter)?
             && manifest.exclude_harnesses.insert(id)
         {
             manifest_changed = true;
@@ -518,6 +534,28 @@ mod tests {
     }
 
     #[test]
+    fn a_dsh_on_path_joins_what_the_markers_name() {
+        let dir = std::env::temp_dir().join(format!("ratchet-harness-dsh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (repo, bin) = (dir.join("repo"), dir.join("bin"));
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let claude = BTreeSet::from([HarnessId::Claude]);
+        assert_eq!(detect_harnesses_with_path(&repo, Some(bin.as_os_str())).targets(), claude);
+        let program = bin.join(if cfg!(windows) { "dsh.exe" } else { "dsh" });
+        fs::write(&program, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = detect_harnesses_with_path(&repo, Some(bin.as_os_str()));
+        assert_eq!(found.targets(), BTreeSet::from([HarnessId::Claude, HarnessId::Dsh]));
+        assert_eq!(found.reasons.get(&HarnessId::Dsh), Some(&vec!["dsh on PATH".to_string()]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn harness_detection_and_legacy_manifest() {
         let dir = std::env::temp_dir().join(format!("ratchet-harness-detect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -562,7 +600,7 @@ mod tests {
             BTreeSet::from([HarnessId::Claude, HarnessId::Cursor, HarnessId::Amp, HarnessId::OpenCode])
         );
         let all_t = resolve_targets(&dir4, Some("all")).unwrap();
-        assert_eq!(all_t.targets().len(), 9);
+        assert_eq!(all_t.targets().len(), 10);
         for id in HarnessId::ALL {
             assert!(all_t.contains(id), "missing {id}");
         }

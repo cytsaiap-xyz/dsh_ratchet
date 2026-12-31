@@ -510,6 +510,7 @@ Flags: `--runs N` (default 3), `--rule ID` (only scenarios that target the rule,
 | `amp[:<model-id>\|smart\|rush]` | Amp CLI, headless |
 | `copilot[:<model-id>]` | GitHub Copilot CLI, headless |
 | `opencode[:<provider/model>]` | OpenCode CLI, headless |
+| `dsh` | dsh (DeepSeek Harness) CLI, headless; the model is the one dsh is set to |
 | `cmd:<executable>` | Local program (section 8.5) |
 | Aliases & custom drivers | Built-in aliases (`opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `gpt5`, `amp-rush`) plus `.ratchet/models.yaml` — run `ratchet test --list-models` |
 

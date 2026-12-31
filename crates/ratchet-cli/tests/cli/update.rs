@@ -305,7 +305,7 @@ fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
     assert!(m.no_temp_files_in_install_dir());
     let asked = fs::read_to_string(&log).unwrap();
     let target = current_target();
-    assert!(asked.starts_with("attestation verify /") && asked.contains(&format!("ratchet-v9.9.9-{target}.tar.gz --repo itsthecsguy/ratchet --hostname github.com --signer-workflow itsthecsguy/ratchet/.github/workflows/release.yml --source-ref refs/tags/v9.9.9")), "{asked}");
+    assert!(asked.starts_with("attestation verify /") && asked.contains(&format!("ratchet-v9.9.9-{target}.tar.gz --repo cytsaiap-xyz/dsh_ratchet --hostname github.com --signer-workflow cytsaiap-xyz/dsh_ratchet/.github/workflows/release.yml --source-ref refs/tags/v9.9.9")), "{asked}");
 
     // The same refusal with --skip-attestation: installed, gh not asked, and the result says so.
     fs::remove_file(&log).unwrap();

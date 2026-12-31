@@ -388,7 +388,7 @@ pub(super) fn check_allowed_tools(files: &[&LintFile], sidecar: &[Rule]) -> Vec<
 
 /// Directories a harness keeps its `skills/` in.
 const HARNESS_DIRS: &[&str] =
-    &[".agent", ".agents", ".amp", ".claude", ".codex", ".cursor", ".gemini", ".github", ".opencode", ".windsurf"];
+    &[".agent", ".agents", ".amp", ".claude", ".codex", ".cursor", ".dsh", ".gemini", ".github", ".opencode", ".windsurf"];
 
 /// For `<base>/<harness>/skills/<dir>/SKILL.md` (or `<base>/skills/...`):
 /// the base, which is the project the skill belongs to.

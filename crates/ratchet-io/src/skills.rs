@@ -2,7 +2,7 @@
 //! Impure (reads the working tree or a git revision).
 //!
 //! Single source of truth (`classify_guidance`, `discover`, `discover_at`,
-//! `is_guidance_path`) covering all 9 supported coding-agent harnesses:
+//! `is_guidance_path`) covering all 10 supported coding-agent harnesses:
 //! - Root & nested `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`,
 //!   `AGENTS.override.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`;
 //!   at the root also `.agents/AGENTS.md` and `.agent/AGENTS.md`
@@ -64,13 +64,14 @@ const EXTRA_ROOT_FILES: [&str; 7] = [
 ];
 
 /// Top-level skill directories watched at repo root.
-const ALL_SKILL_DIRS: [&str; 11] = [
+const ALL_SKILL_DIRS: [&str; 12] = [
     ".agent/skills",
     ".agents/skills",
     ".amp/skills",
     ".claude/skills",
     ".codex/skills",
     ".cursor/skills",
+    ".dsh/skills",
     ".gemini/skills",
     ".github/skills",
     ".opencode/skills",
@@ -234,7 +235,7 @@ fn has_suffix(name: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|s| name.ends_with(s))
 }
 
-/// Classifies a repo-relative path (`/` separators) across all 9 harnesses.
+/// Classifies a repo-relative path (`/` separators) across all 10 harnesses.
 /// Returns `None` if the path is not a recognized guidance file.
 pub fn classify_guidance(rel: &str) -> Option<GuidanceMeta> {
     let rel = rel.trim_start_matches("./");
@@ -1184,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn discovers_all_nine_harness_guidance_formats_and_matches_git_tree() {
+    fn discovers_all_ten_harness_guidance_formats_and_matches_git_tree() {
         let root = temp_dir("skills-all-harnesses");
         write(&root, "CLAUDE.local.md", RULE);
         write(&root, "AGENT.md", RULE);
@@ -1209,6 +1210,7 @@ mod tests {
         write(&root, ".codex/skills/lint/SKILL.md", RULE);
         write(&root, ".opencode/skills/test/SKILL.md", RULE);
         write(&root, ".amp/skills/ship/SKILL.md", RULE);
+        write(&root, ".dsh/skills/release/SKILL.md", RULE);
 
         let found = discover(&root).unwrap();
         assert_eq!(
@@ -1224,6 +1226,7 @@ mod tests {
                 ".cursor/rules/nested/react.mdc",
                 ".cursor/rules/ts.md",
                 ".cursorrules",
+                ".dsh/skills/release/SKILL.md",
                 ".gemini/GEMINI.md",
                 ".gemini/skills/deploy/SKILL.md",
                 ".github/copilot-instructions.md",

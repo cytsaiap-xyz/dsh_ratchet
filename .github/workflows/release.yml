@@ -196,7 +196,7 @@ jobs:
 
       # Signed statements that these archives were built by this workflow
       # from this commit: `gh attestation verify <archive> --repo
-      # itsthecsguy/ratchet`. If this step fails, so does the job, before
+      # cytsaiap-xyz/dsh_ratchet`. If this step fails, so does the job, before
       # the release is created and before the Homebrew tap and crates.io
       # move: the workflow `ratchet ci init` writes installs nothing
       # without an attestation, and one cannot be added to a published
@@ -233,7 +233,8 @@ jobs:
     name: Update Homebrew Tap
     timeout-minutes: 10
     needs: [preflight, publish]
-    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false'
+    # The tap is the original repository's; this fork never pushes to it.
+    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false' && github.repository == 'itsthecsguy/ratchet'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -273,9 +274,10 @@ jobs:
 
   crates:
     name: Publish to crates.io
+    # So are the crates: a release of this fork is a GitHub release only.
     timeout-minutes: 40
     needs: [preflight, publish]
-    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
+    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != '')) && github.repository == 'itsthecsguy/ratchet'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -27,7 +27,7 @@ use crate::translate::{
     allow_json, empty_json, parse_claude_pre_tool_output, PreToolDecision, TranslatedEvent,
 };
 use crate::{
-    amp, antigravity, codex, copilot, cursor, gemini, opencode, windsurf, Harness, Options,
+    amp, antigravity, codex, copilot, cursor, dsh, gemini, opencode, windsurf, Harness, Options,
     MAX_STDIN_BYTES,
 };
 
@@ -321,14 +321,15 @@ fn translate_harness_output(harness: Harness, event: HookEventName, claude: &Hoo
         Harness::Copilot => copilot::translate_output(event, claude),
         Harness::OpenCode => opencode::translate_output(event, claude),
         Harness::Windsurf => windsurf::translate_output(event, claude),
+        Harness::Dsh => dsh::translate_output(event, claude),
     }
 }
 
 /// Valid harness-specific fail-open output emitted on unrecoverable panic
-/// (strict JSON for Gemini/Amp/OpenCode/Cursor, empty silent exit 0 for others).
+/// (strict JSON for Gemini/Amp/OpenCode/Cursor/dsh, empty silent exit 0 for others).
 pub(crate) fn fail_open_output(event: HookEventName, harness: Harness) -> HookOutput {
     match harness {
-        Harness::Gemini => empty_json(),
+        Harness::Gemini | Harness::Dsh => empty_json(),
         Harness::Amp => match event {
             HookEventName::PreToolUse => allow_json("action", "allow"),
             _ => empty_json(),
@@ -700,6 +701,7 @@ fn parse_harness_event(harness: Harness, event: &str) -> Option<HookEventName> {
         Harness::Copilot => copilot::parse_event(event),
         Harness::OpenCode => opencode::parse_event(event),
         Harness::Windsurf => windsurf::parse_event(event),
+        Harness::Dsh => dsh::parse_event(event),
     }
 }
 
@@ -793,6 +795,7 @@ fn handle_with_entry(
         Harness::Copilot => copilot::handle_entry(event, stdin, options, arm_watchdog, started),
         Harness::OpenCode => opencode::handle_entry(event, stdin, options, arm_watchdog, started),
         Harness::Windsurf => windsurf::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Dsh => dsh::handle_entry(event, stdin, options, arm_watchdog, started),
     }
 }
 
