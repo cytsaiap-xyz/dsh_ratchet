@@ -170,14 +170,14 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: printf '%s' "$NEEDS" | jq -e 'all(.[]; .result == "success")'
 
-  # The job below reads the latest release from GitHub, so it is not among
+  # The job below downloads a release from GitHub, so it is not among
   # the checks a pull request needs.
 
-  # The hook, lint and check --ci of this change next to the latest release,
+  # The hook, lint and check --ci of this change next to the original v0.8.3,
   # run in turn on the same runner (scripts/timing.py). The hook has a budget
   # of 5 ms at the median; this catches a change that spends it.
   timing:
-    name: Timing against the latest release
+    name: Timing against the original release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -196,10 +196,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Install the latest release next to it
-        run: RATCHET_INSTALL_DIR="$RUNNER_TEMP/released" sh scripts/install.sh
+      # The release this fork starts from, of the original repository: the fork
+      # has none of its own to compare with. This only downloads.
+      - name: Install the release this fork starts from next to it
+        env:
+          RATCHET_VERSION: v0.8.3
+        run: |
+          curl -fsSL --max-time 60 --retry 3 "https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh" -o "$RUNNER_TEMP/install-original.sh"
+          RATCHET_INSTALL_DIR="$RUNNER_TEMP/released" sh "$RUNNER_TEMP/install-original.sh"
 
-      - name: No case is slower than the latest release by more than half
+      - name: No case is slower than that release by more than half
         run: python3 scripts/timing.py target/release/ratchet --against "$RUNNER_TEMP/released/ratchet" --runs 300 --max-ratio 1.5
 
   msrv:
